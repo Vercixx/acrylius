@@ -8,18 +8,23 @@ name: ios-ipa
 
 on:
   workflow_dispatch:
+    inputs:
+      use_intel:
+        description: Use an Intel runner with Xcode 26.6 if ARM runners are busy
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
 
 env:
-  XCODE_VERSION: "27.2"
+  XCODE_VERSION: ${{ inputs.use_intel && '26.6' || '27.2' }}
   # Outside target/, which Swatinem/rust-cache prunes as its own.
   XCODEGEN_CACHE: ${{ github.workspace }}/.xcodegen
   XCODE_CAS: ${{ github.workspace }}/.xcode-cas
 
 jobs:
   ipa:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.use_intel && 'macos-26-intel' || 'xcode-27' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -55,7 +60,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.XCODEGEN_CACHE }}
-          key: xcodegen-${{ runner.os }}-${{ env.XCODE_VERSION }}-21ac9944b0ab546a07422dbed86f33dd2ebd76f8
+          key: xcodegen-${{ runner.arch }}-${{ env.XCODE_VERSION }}-21ac9944b0ab546a07422dbed86f33dd2ebd76f8
 
       - name: Generate the Xcode project
         run: |
@@ -88,10 +93,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.XCODE_CAS }}
-          key: xcode-cas-${{ runner.os }}-${{ env.XCODE_VERSION }}-${{ github.sha }}-${{ github.run_id }}
+          key: xcode-cas-${{ runner.arch }}-${{ env.XCODE_VERSION }}-${{ github.sha }}-${{ github.run_id }}
           restore-keys: |
-            xcode-cas-${{ runner.os }}-${{ env.XCODE_VERSION }}-${{ github.sha }}-
-            xcode-cas-${{ runner.os }}-${{ env.XCODE_VERSION }}-
+            xcode-cas-${{ runner.arch }}-${{ env.XCODE_VERSION }}-${{ github.sha }}-
+            xcode-cas-${{ runner.arch }}-${{ env.XCODE_VERSION }}-
 
       - name: Build
         run: |
