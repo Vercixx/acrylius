@@ -169,6 +169,8 @@ struct Session<'a> {
     visible: HashSet<String>,
     current: Option<String>,
     subscribed: bool,
+    include_tools: bool,
+    questions: HashMap<String, Vec<String>>,
 }
 
 impl<'a> Session<'a> {
@@ -180,6 +182,8 @@ impl<'a> Session<'a> {
             visible: HashSet::new(),
             current: None,
             subscribed: false,
+            include_tools: false,
+            questions: HashMap::new(),
         }
     }
 
@@ -224,12 +228,70 @@ impl<'a> Session<'a> {
                 let event: Value = serde_json::from_str(&text).map_err(|_| Failure::Offline)?;
                 if event.get("id").is_none() {
                     self.notify(&event)?;
+                } else if event["method"] == "item/tool/requestUserInput" {
+                    self.ask(&event["id"], &event["params"])?;
                 }
                 Ok(event)
             }
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(Value::Null),
             _ => Err(Failure::Offline),
         }
+    }
+
+    fn ask(&mut self, request: &Value, params: &Value) -> Result<(), Failure> {
+        let Some(id) = self.current.as_deref() else {
+            return Ok(());
+        };
+        if params["threadId"] != id || !(request.is_string() || request.is_number()) {
+            return Ok(());
+        }
+        let mut keys = Vec::new();
+        let mut questions = Vec::new();
+        for q in array(&params["questions"]) {
+            let (Some(key), Some(title)) = (q["id"].as_str(), q["question"].as_str()) else {
+                return Ok(());
+            };
+            if q["isSecret"] == true {
+                return Ok(());
+            }
+            keys.push(key.to_owned());
+            let options: Vec<_> = array(&q["options"])
+                .filter_map(|o| o["label"].as_str())
+                .collect();
+            questions.push(json!({"id":key,"title":title,"options":options}));
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let key = request.to_string();
+        self.questions.insert(key.clone(), keys);
+        self.phone.json(&json!({"method":"question/asked","params":{
+            "threadId":id,"prompt":{"id":key,"questions":questions}
+        }}))
+    }
+
+    async fn answer(&mut self, req: &Request) -> Result<Value, Failure> {
+        let expired = Failure::Rejected("This question is no longer pending.");
+        let Some(key) = req.params.get("requestId") else {
+            return Err(expired);
+        };
+        let Some(keys) = self.questions.get(key) else {
+            return Err(expired);
+        };
+        let mut answers = json!({});
+        for (index, id) in keys.iter().enumerate() {
+            let text = req
+                .params
+                .get(&index.to_string())
+                .filter(|s| !s.trim().is_empty() && s.len() <= 65536)
+                .ok_or(Failure::Rejected("Answer each question before sending."))?;
+            answers[id] = json!({"answers":[text]});
+        }
+        let id: Value = serde_json::from_str(key).map_err(|_| Failure::Offline)?;
+        self.questions.remove(key);
+        self.send(json!({"id":id,"result":{"answers":answers}}))
+            .await?;
+        Ok(json!({}))
     }
 
     fn notify(&mut self, event: &Value) -> Result<(), Failure> {
@@ -246,12 +308,21 @@ impl<'a> Session<'a> {
                 let state = status(&p["status"]);
                 if state == "notLoaded" && self.current.as_deref() == Some(id) {
                     self.subscribed = false;
+                    self.questions.clear();
                 }
                 json!({"state":state})
             }
+            "serverRequest/resolved" if self.current.as_deref() == Some(id) => {
+                let key = p["requestId"].to_string();
+                if self.questions.remove(&key).is_none() {
+                    return Ok(());
+                }
+                json!({"requestId":key})
+            }
             _ if !self.subscribed || self.current.as_deref() != Some(id) => return Ok(()),
             "item/started" | "item/completed" => {
-                let Some(item) = message(&p["turnId"], &p["item"]) else {
+                let Some(item) = self.message(&p["turnId"], &p["item"], method == "item/started")
+                else {
                     return Ok(());
                 };
                 json!({"message":item})
@@ -262,7 +333,12 @@ impl<'a> Session<'a> {
                 };
                 json!({"itemId":format!("{turn}/{item}"),"delta":p["delta"]})
             }
-            "turn/started" | "turn/completed" => json!({"status":p["turn"]["status"]}),
+            "turn/started" | "turn/completed" => {
+                if method == "turn/completed" {
+                    self.questions.clear();
+                }
+                json!({"status":p["turn"]["status"],"turnId":p["turn"]["id"]})
+            }
             _ => return Ok(()),
         };
         data["threadId"] = json!(id);
@@ -318,9 +394,14 @@ impl<'a> Session<'a> {
         })).await?;
         let messages: Vec<_> = array(&page["data"])
             .rev()
-            .flat_map(|turn| array(&turn["items"]).filter_map(|item| message(&turn["id"], item)))
+            .flat_map(|turn| {
+                array(&turn["items"]).filter_map(|item| self.message(&turn["id"], item, false))
+            })
             .collect();
-        Ok(json!({"messages":messages,"cursor":page["nextCursor"]}))
+        let active = array(&page["data"])
+            .find(|t| t["status"] == "inProgress")
+            .map(|t| &t["id"]);
+        Ok(json!({"messages":messages,"cursor":page["nextCursor"],"turnId":active}))
     }
 
     async fn leave(&mut self) -> Result<(), Failure> {
@@ -330,12 +411,70 @@ impl<'a> Session<'a> {
         }
         self.current = None;
         self.subscribed = false;
+        self.questions.clear();
         Ok(())
+    }
+
+    fn message(&self, turn: &Value, item: &Value, started: bool) -> Option<Value> {
+        let id = format!("{}/{}", turn.as_str()?, item["id"].as_str()?);
+        match item["type"].as_str()? {
+            "userMessage" => {
+                let text = array(&item["content"])
+                    .filter(|part| part["type"] == "text")
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(json!({"id":id,"user":true,"text":text}))
+            }
+            "agentMessage" => {
+                let mut message = json!({"id":id,"user":false,"text":item["text"].as_str()?});
+                if let Some(phase) = item["phase"].as_str() {
+                    message["phase"] = json!(phase);
+                }
+                if item["questions"].is_array() {
+                    let questions: Vec<_> = array(&item["questions"])
+                        .enumerate()
+                        .filter_map(|(i, q)| {
+                            let key =
+                                json!(["request_user_input_async", item["id"], i]).to_string();
+                            let options: Vec<_> =
+                                array(&q["options"]).filter_map(Value::as_str).collect();
+                            Some(json!({"id":key,"title":q["title"].as_str()?,"options":options}))
+                        })
+                        .collect();
+                    if !questions.is_empty() {
+                        message["questions"] = json!(questions);
+                    }
+                }
+                Some(message)
+            }
+            kind if self.include_tools => {
+                let (tool, detail) = tool_summary(kind, item)?;
+                let status = match item["status"].as_str() {
+                    Some(status @ ("failed" | "declined" | "interrupted")) => status,
+                    _ if item["exitCode"].as_i64().is_some_and(|code| code != 0)
+                        || item["success"] == false =>
+                    {
+                        "failed"
+                    }
+                    Some("inProgress" | "in_progress") => "inProgress",
+                    _ if started => "inProgress",
+                    _ => "completed",
+                };
+                Some(json!({
+                    "id":id, "user":false, "text":detail.chars().take(120).collect::<String>(),
+                    "tool":{"kind":tool, "status":status, "exitCode":item["exitCode"].as_i64(),
+                        "durationMs":item["durationMs"].as_u64()}
+                }))
+            }
+            _ => None,
+        }
     }
 
     async fn handle(&mut self, req: &Request) -> Result<Value, Failure> {
         let method = req.method.as_str();
         if method == "thread/list" {
+            self.include_tools = req.params.get("tools").is_some_and(|s| s == "1");
             return self.list().await;
         }
         let id = req
@@ -381,7 +520,8 @@ impl<'a> Session<'a> {
                     .ok_or(Failure::Rejected("Refresh the conversation."))?;
                 self.history(Some(cursor)).await
             }
-            "turn/start" if selected && self.subscribed => {
+            "question/answer" if selected && self.subscribed => self.answer(req).await,
+            "turn/start" | "turn/steer" if selected && self.subscribed => {
                 let text = req
                     .params
                     .get("text")
@@ -389,19 +529,27 @@ impl<'a> Session<'a> {
                     .ok_or(Failure::Rejected("Send between 1 and 65536 bytes of text."))?;
                 let data = self.call("thread/read", params).await?;
                 let t = &data["thread"];
+                let steering = method == "turn/steer";
+                let expected = if steering { "active" } else { "idle" };
                 if !interactive(t)
-                    || status(&t["status"]) != "idle"
+                    || status(&t["status"]) != expected
                     || t["canAcceptDirectInput"] == false
                 {
                     return Err(Failure::Rejected(
                         "Wait for this session to become available.",
                     ));
                 }
-                self.call(
-                    "turn/start",
-                    json!({"threadId":id,"input":[{"type":"text","text":text,"text_elements":[]}]}),
-                )
-                .await?;
+                let mut input =
+                    json!({"threadId":id,"input":[{"type":"text","text":text,"text_elements":[]}]});
+                if steering {
+                    let turn = req
+                        .params
+                        .get("expectedTurnId")
+                        .filter(|s| !s.is_empty())
+                        .ok_or(Failure::Rejected("Refresh the conversation."))?;
+                    input["expectedTurnId"] = json!(turn);
+                }
+                self.call(method, input).await?;
                 Ok(json!({}))
             }
             _ => Err(Failure::Rejected("This action is unavailable.")),
@@ -440,31 +588,39 @@ fn summary(thread: &Value) -> Value {
         .chars()
         .take(140)
         .collect();
-    let project = thread["cwd"]
-        .as_str()
-        .and_then(|path| Path::new(path).file_name()?.to_str())
-        .unwrap_or_default();
+    let project = file_name(&thread["cwd"]);
     json!({
         "id":thread["id"], "title":title, "project":project, "updatedAt":thread["updatedAt"],
         "state":status(&thread["status"]), "writable":thread["canAcceptDirectInput"] != false
     })
 }
 
-fn message(turn: &Value, item: &Value) -> Option<Value> {
-    let id = format!("{}/{}", turn.as_str()?, item["id"].as_str()?);
-    let (user, text) = match item["type"].as_str()? {
-        "userMessage" => (
-            true,
-            array(&item["content"])
-                .filter(|part| part["type"] == "text")
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        "agentMessage" => (false, item["text"].as_str()?.to_owned()),
-        _ => return None,
-    };
-    Some(json!({"id":id,"user":user,"text":text}))
+fn file_name(path: &Value) -> &str {
+    path.as_str()
+        .and_then(|s| Path::new(s).file_name()?.to_str())
+        .unwrap_or_default()
+}
+
+fn tool_summary<'a>(kind: &'a str, item: &'a Value) -> Option<(&'a str, &'a str)> {
+    match kind {
+        "commandExecution" => {
+            let action = &item["commandActions"][0];
+            match action["type"].as_str() {
+                Some(action_type @ ("read" | "listFiles" | "search")) => {
+                    Some((action_type, file_name(&action["path"])))
+                }
+                _ => Some((kind, "")),
+            }
+        }
+        "fileChange" => Some((kind, file_name(&item["changes"][0]["path"]))),
+        "imageView" => Some((kind, file_name(&item["path"]))),
+        "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => {
+            Some((kind, item["tool"].as_str()?))
+        }
+        "functionCallOutput" => Some((kind, item["name"].as_str()?)),
+        "webSearch" | "imageGeneration" | "sleep" => Some((kind, "")),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -494,6 +650,146 @@ mod tests {
             .await
             .unwrap();
         call["params"].clone()
+    }
+
+    #[tokio::test]
+    async fn loaded_turn_keeps_phases_questions_and_safe_tool_details() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let socket = Socket::from_raw_socket(a, Role::Client, None).await;
+        let mut daemon = Socket::from_raw_socket(b, Role::Server, None).await;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let phone = Phone {
+            peer: DeviceId::of(&[1; 32]),
+            events,
+        };
+        let mut session = Session::new(socket, &phone);
+        let server = tokio::spawn(async move {
+            let active = json!({"id":"t","source":"cli","status":{"type":"active"}});
+            respond(&mut daemon, "thread/loaded/list", json!({"data":["t"]})).await;
+            respond(&mut daemon, "thread/list", json!({"data":[active]})).await;
+            respond(&mut daemon, "thread/read", json!({"thread":active})).await;
+            respond(&mut daemon, "thread/resume", json!({"thread":active})).await;
+            respond(&mut daemon,"thread/turns/list",json!({"data":[{
+                "id":"a","status":"inProgress","items":[
+                    {"type":"agentMessage","id":"n","text":"Checking","phase":"commentary"},
+                    {"type":"commandExecution","id":"c","status":"completed","command":"private",
+                     "commandActions":[{"type":"read","path":"/private/test.rs"}],"aggregatedOutput":"private"},
+                    {"type":"mcpToolCall","id":"m","status":"failed","tool":"fetch","arguments":"private","error":"private"},
+                    {"type":"reasoning","id":"r","text":"private"},
+                    {"type":"agentMessage","id":"q","phase":"final_answer","text":"Which?",
+                     "questions":[{"title":"Which?","options":["A","B"]},{"title":"Why?"}]}
+                ]
+            }]})).await;
+            respond(&mut daemon, "thread/read", json!({"thread":active})).await;
+            let params = respond(&mut daemon, "turn/steer", json!({"turnId":"a"})).await;
+            assert_eq!(
+                params,
+                json!({"threadId":"t","expectedTurnId":"a",
+                "input":[{"type":"text","text":"Follow up","text_elements":[]}]})
+            );
+            respond(
+                &mut daemon,
+                "thread/read",
+                json!({"thread":{"source":"cli","status":{"type":"idle"}}}),
+            )
+            .await;
+        });
+        let mut list = request("thread/list");
+        list.params.insert("tools".into(), "1".into());
+        session.handle(&list).await.unwrap();
+        let page = session.handle(&request("thread/read")).await.unwrap();
+        assert_eq!(page["turnId"], "a");
+        let items = &page["messages"];
+        assert_eq!(items.as_array().unwrap().len(), 4);
+        assert_eq!(items[0]["phase"], "commentary");
+        assert_eq!(items[1]["tool"]["kind"], "read");
+        assert_eq!(items[1]["text"], "test.rs");
+        assert_eq!(items[2]["tool"]["status"], "failed");
+        assert_eq!(items[3]["phase"], "final_answer");
+        assert_eq!(
+            items[3]["questions"][0]["id"],
+            r#"["request_user_input_async","q",0]"#
+        );
+        assert_eq!(items[3]["questions"][1]["options"], json!([]));
+        assert!(!page.to_string().contains("private"));
+        session
+            .notify(
+                &json!({"method":"item/started","params":{"threadId":"t","turnId":"a",
+            "item":{"id":"s","type":"webSearch","query":"private"}}}),
+            )
+            .unwrap();
+        let Event::Local(LocalCommand::Plugin { body, .. }) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let event: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(event["params"]["message"]["tool"]["status"], "inProgress");
+        assert!(!event.to_string().contains("private"));
+        let mut steer = request("turn/steer");
+        steer.params.insert("expectedTurnId".into(), "a".into());
+        session.handle(&steer).await.unwrap();
+        assert!(matches!(
+            session.handle(&steer).await,
+            Err(Failure::Rejected(_))
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn answers_only_pending_nonsecret_input_for_the_open_thread() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let socket = Socket::from_raw_socket(a, Role::Client, None).await;
+        let mut daemon = Socket::from_raw_socket(b, Role::Server, None).await;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let phone = Phone {
+            peer: DeviceId::of(&[1; 32]),
+            events,
+        };
+        let mut session = Session::new(socket, &phone);
+        session.current = Some("t".into());
+        session.visible.insert("t".into());
+        session.subscribed = true;
+        let mut answer = request("question/answer");
+        answer.params.insert("requestId".into(), "9".into());
+        answer.params.insert("0".into(), "A".into());
+        let mut params = json!({"threadId":"other","questions":[
+            {"id":"pick","question":"Which?","options":[{"label":"A","description":"Example"}]},
+            {"id":"detail","question":"Why?"}
+        ]});
+        session.ask(&json!(9), &params).unwrap();
+        params["threadId"] = json!("t");
+        params["questions"][1]["isSecret"] = json!(true);
+        session.ask(&json!(9), &params).unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(session.handle(&answer).await.is_err());
+        params["questions"][1]["isSecret"] = json!(false);
+        let frame = json!({"id":9,"method":"item/tool/requestUserInput","params":params});
+        daemon
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+        session.next().await.unwrap();
+        let Event::Local(LocalCommand::Plugin { body, .. }) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let event: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            event["params"]["prompt"]["questions"][0]["options"],
+            json!(["A"])
+        );
+        assert!(session.handle(&answer).await.is_err());
+        answer.params.insert("1".into(), "Custom".into());
+        session.handle(&answer).await.unwrap();
+        let reply = daemon.next().await.unwrap().unwrap();
+        let reply: Value = serde_json::from_slice(&reply.into_data()).unwrap();
+        assert_eq!(
+            reply,
+            json!({"id":9,"result":{"answers":{"pick":{"answers":["A"]},"detail":{"answers":["Custom"]}}}})
+        );
+        assert!(session.handle(&answer).await.is_err());
+        session.ask(&json!(10), &params).unwrap();
+        session.notify(&json!({"method":"serverRequest/resolved","params":{"threadId":"t","requestId":10}})).unwrap();
+        answer.params.insert("requestId".into(), "10".into());
+        assert!(session.handle(&answer).await.is_err());
     }
 
     #[tokio::test]

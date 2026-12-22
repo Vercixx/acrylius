@@ -471,6 +471,76 @@ func testCodex() async {
 }
 await testCodex()
 
+@MainActor
+func testActiveCodexTurn() async {
+    let sessions = CodexSessions()
+    let commands = sessions.start(peer: "host")
+    func incoming(_ json: String) {
+        sessions.ingest(.plugin(peer: "host", cap: capCodex(), ty: "json", body: Data(json.utf8)))
+    }
+
+    incoming(#"{"method":"ready"}"#)
+    let thread = #"{"id":"a","title":"Test","project":"Example","updatedAt":10,"state":"active","writable":true}"#
+    incoming(#"{"id":1,"result":{"threads":[\#(thread)]}}"#)
+    sessions.open(sessions.threads[0])
+    let note = #"{"id":"t/n","user":false,"text":"Checking","phase":"commentary"}"#
+    incoming(#"{"id":2,"result":{"thread":\#(thread),"turnId":"t","messages":[\#(note)]}}"#)
+    check(sessions.messages.first?.phase == "commentary", "history preserves commentary")
+    sessions.draft = "Try the other path"
+    check(sessions.canSend && sessions.steering, "a loaded active turn accepts steering")
+    sessions.send()
+    incoming(#"{"id":3,"error":{"message":"Turn changed"}}"#)
+    check(sessions.draft == "Try the other path" && !sessions.sending, "rejected steering keeps the draft")
+    incoming(#"{"method":"item/started","params":{"threadId":"a","message":{"id":"t/c","text":"","user":false,"tool":{"kind":"commandExecution","status":"inProgress"}}}}"#)
+    incoming(#"{"method":"item/completed","params":{"threadId":"a","message":{"id":"t/c","text":"","user":false,"tool":{"kind":"commandExecution","status":"failed","exitCode":2}}}}"#)
+    check(sessions.messages.count == 2 && sessions.messages.last?.tool?.exitCode == 2, "one tool row updates in place")
+    let questions = #"[{"id":"q1","title":"Which?","options":["A","B"]},{"id":"q2","title":"Why?","options":[]}]"#
+    incoming(#"{"method":"item/completed","params":{"threadId":"a","message":{"id":"t/q","text":"Which?","user":false,"questions":\#(questions)}}}"#)
+    let question = sessions.messages.last!
+    let pending = sessions.unanswered(in: question)
+    check(pending.count == 2 && pending[0].options == ["A", "B"], "choices and free text arrive together")
+    sessions.answer(pending, values: ["q1": "A"], requestID: nil)
+    check(!sessions.sending, "a partial form stays open")
+    sessions.answer(pending, values: ["q1": "B", "q2": "Custom"], requestID: nil)
+    incoming(#"{"id":4,"result":{}}"#)
+    check(sessions.unanswered(in: question).isEmpty && !sessions.draft.isEmpty, "answering preserves the composer")
+    incoming(#"{"method":"thread/status/changed","params":{"threadId":"a","state":"question"}}"#)
+    incoming(#"{"method":"question/asked","params":{"threadId":"a","prompt":{"id":"9","questions":\#(questions)}}}"#)
+    check(!sessions.canSend && sessions.prompts.count == 1, "a blocking question takes priority")
+    sessions.answer(pending, values: ["q1": "A", "q2": "Other"], requestID: "9")
+    incoming(#"{"id":5,"result":{}}"#)
+    check(sessions.prompts.isEmpty, "a submitted server prompt closes")
+    incoming(#"{"method":"question/asked","params":{"threadId":"a","prompt":{"id":"10","questions":\#(questions)}}}"#)
+    incoming(#"{"method":"serverRequest/resolved","params":{"threadId":"a","requestId":"10"}}"#)
+    check(sessions.prompts.isEmpty, "an answer on the computer closes the prompt")
+    incoming(#"{"method":"item/started","params":{"threadId":"a","message":{"id":"t/f","user":false,"phase":"final_answer","text":""}}}"#)
+    incoming(#"{"method":"item/agentMessage/delta","params":{"threadId":"a","itemId":"t/f","delta":"Done"}}"#)
+    incoming(#"{"method":"item/completed","params":{"threadId":"a","message":{"id":"t/f","user":false,"text":"Done"}}}"#)
+    check(sessions.messages.last?.phase == "final_answer", "the final answer keeps its phase across deltas")
+    incoming(#"{"method":"turn/started","params":{"threadId":"a","turnId":"second"}}"#)
+    sessions.send()
+    sessions.end()
+    var sent: [[String: Any]] = []
+    for await command in commands {
+        if case let .pluginCommand(_, _, "json", body) = command {
+            sent.append(try! JSONSerialization.jsonObject(with: body) as! [String: Any])
+        }
+    }
+    check(sent.compactMap { $0["method"] as? String } ==
+          ["thread/list", "thread/read", "turn/steer", "turn/steer", "question/answer", "turn/steer"],
+          "answers follow the correct protocol and steering never starts a new turn")
+    let params = sent.map { $0["params"] as! [String: String] }
+    check(params[0]["tools"] == "1" && params[2]["expectedTurnId"] == "t" &&
+          params[5]["expectedTurnId"] == "second", "steering targets the specific turn on screen")
+    let reply = CodexMessage(id: "m", user: true, text: params[3]["text"]!)
+    let ideReply = "# Context from my IDE setup:\nExample\n## My request for Codex:\n" + reply.text
+    check(CodexReply.parse(ideReply).count == 2 && CodexReply.parse("Example\n" + reply.text).isEmpty,
+          "only standalone replies or IDE replies are interpreted as answers")
+    check(reply.replies.map(\.answer) == ["B", "Custom"] && !reply.displayText.contains("questionItemId"),
+          "structured answers show as readable text")
+}
+await testActiveCodexTurn()
+
 await alpha.stop(); await bravo.stop(); await mallory.stop()
 
 print(failures == 0 ? "\nall passed" : "\n\(failures) FAILED")

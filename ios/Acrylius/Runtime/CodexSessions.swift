@@ -17,6 +17,65 @@ struct CodexMessage: Decodable, Equatable, Identifiable {
     let id: String
     let user: Bool
     var text: String
+    var phase: String?
+    var tool: CodexTool?
+    var questions: [CodexQuestion]?
+
+    var replies: [CodexReply] {
+        user ? CodexReply.parse(text) : []
+    }
+
+    var displayText: String {
+        let answers = replies
+        if answers.isEmpty { return text }
+        return answers.map { "\($0.question)\n\($0.answer)" }.joined(separator: "\n\n")
+    }
+}
+
+struct CodexQuestion: Decodable, Equatable, Identifiable {
+    let id: String
+    let title: String
+    let options: [String]
+}
+
+struct CodexPrompt: Decodable, Equatable, Identifiable {
+    let id: String
+    let questions: [CodexQuestion]
+}
+
+struct CodexReply: Codable {
+    let questionItemId: String
+    let question: String
+    let answer: String
+
+    private static let start = "<send_user_message_question_reply>"
+    private static let end = "</send_user_message_question_reply>"
+
+    static func encode(_ answers: [Self]) -> String? {
+        guard let data = try? JSONEncoder().encode(answers) else { return nil }
+        return "\(start)\n\(String(decoding: data, as: UTF8.self))\n\(end)"
+    }
+
+    static func parse(_ text: String) -> [Self] {
+        var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("# Context from my IDE setup:\n"),
+           let marker = text.range(of: "\n## My request for Codex:\n", options: .backwards) {
+            text = text[marker.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard text.hasPrefix(start), text.hasSuffix(end) else { return [] }
+        let data = Data(text.dropFirst(start.count).dropLast(end.count).utf8)
+        let decoder = JSONDecoder()
+        if let many = try? decoder.decode([Self].self, from: data) { return many }
+        if let one = try? decoder.decode(Self.self, from: data) { return [one] }
+        return []
+    }
+}
+
+struct CodexTool: Decodable, Equatable {
+    let kind: String
+    let status: String
+    let exitCode: Int?
+    let durationMs: Int?
 }
 
 struct CodexFrame: Decodable {
@@ -34,6 +93,9 @@ struct CodexFrame: Decodable {
         let messages: [CodexMessage]?
         let cursor: String?
         let threadId: String?
+        let turnId: String?
+        let prompt: CodexPrompt?
+        let requestId: String?
         let state: String?
         let status: String?
         let message: CodexMessage?
@@ -53,6 +115,9 @@ final class CodexSessions {
     private(set) var threads: [CodexConversation] = []
     private(set) var selected: CodexConversation?
     private(set) var messages: [CodexMessage] = []
+    private(set) var prompts: [CodexPrompt] = []
+    private(set) var activeTurnID: String?
+    private var answered = Set<String>()
     private(set) var cursor: String?
     private(set) var online = false
     private(set) var reading = false
@@ -122,8 +187,16 @@ final class CodexSessions {
         }
     }
 
+    var steering: Bool {
+        selected?.state == "active" && activeTurnID != nil
+    }
+
+    var canWrite: Bool {
+        online && loadedPage && !reading && !sending && selected?.writable == true
+    }
+
     var canSend: Bool {
-        online && loadedPage && selected?.available == true && !reading && !sending
+        canWrite && (selected?.available == true || steering)
             && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && draft.utf8.count <= 65536
     }
@@ -142,6 +215,8 @@ final class CodexSessions {
     }
 
     private func disconnected() {
+        prompts.removeAll()
+        activeTurnID = nil
         connecting = false
         if sending { issue = "Delivery uncertain. Check the conversation before sending again." }
         online = false
@@ -164,7 +239,7 @@ final class CodexSessions {
     func refresh() {
         guard online, !listing else { return }
         listing = true
-        request("thread/list")
+        request("thread/list", ["tools": "1"])
     }
 
     func reload() async {
@@ -203,6 +278,9 @@ final class CodexSessions {
         self.selected = nil
         cursor = nil
         messages = []
+        prompts.removeAll()
+        answered.removeAll()
+        activeTurnID = nil
         draft = ""
         loadedPage = false
         reading = false
@@ -212,11 +290,60 @@ final class CodexSessions {
     }
 
     func send() {
-        guard canSend, let selected else { return }
+        guard canSend else { return }
+        sendText(draft)
+    }
+
+    private func sendText(_ text: String) {
+        guard let selected else { return }
         sending = true
         issue = nil
         scrollToLatest += 1
-        request("turn/start", ["threadId": selected.id, "text": draft])
+        var params = ["threadId": selected.id, "text": text]
+        if steering { params["expectedTurnId"] = activeTurnID }
+        request(steering ? "turn/steer" : "turn/start", params)
+    }
+
+    func unanswered(in message: CodexMessage) -> [CodexQuestion] {
+        guard let questions = message.questions, selected?.loaded == true else { return [] }
+        if let activeTurnID {
+            guard message.id.hasPrefix(activeTurnID + "/") else { return [] }
+        } else if selected?.state != "idle" || messages.last?.id != message.id {
+            return []
+        }
+        let itemID = message.id.split(separator: "/", maxSplits: 1).last.map(String.init)
+        if let itemID, answered.contains(itemID) { return [] }
+        return questions.filter { !answered.contains($0.id) }
+    }
+
+    func answer(_ questions: [CodexQuestion], values: [String: String], requestID: String?) {
+        guard canWrite, let selected, !questions.isEmpty,
+              questions.allSatisfy({ values[$0.id]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false })
+        else { return }
+        guard values.values.reduce(0, { $0 + $1.utf8.count }) <= 65536 else {
+            issue = "Message too long. Send it in smaller parts."
+            return
+        }
+        if let requestID {
+            guard prompts.contains(where: { $0.id == requestID && $0.questions == questions }) else { return }
+            var params = ["threadId": selected.id, "requestId": requestID]
+            for (index, question) in questions.enumerated() {
+                params[String(index)] = values[question.id]
+            }
+            sending = true
+            issue = nil
+            request("question/answer", params)
+        } else {
+            guard (selected.available || steering), messages.contains(where: { unanswered(in: $0) == questions }) else { return }
+            let replies = questions.map {
+                CodexReply(questionItemId: $0.id, question: $0.title, answer: values[$0.id] ?? "")
+            }
+            guard let text = CodexReply.encode(replies), text.utf8.count <= 65536 else {
+                issue = "Message too long. Send it in smaller parts."
+                return
+            }
+            sendText(text)
+        }
     }
 
     private func receive(_ frame: CodexFrame) {
@@ -260,9 +387,11 @@ final class CodexSessions {
                 return
             }
             selected = thread
+            activeTurnID = result?.turnId
             if let index = threads.firstIndex(where: { $0.id == thread.id }) { threads[index] = thread }
             var seen = Set<String>()
             let latest = page.filter { seen.insert($0.id).inserted }
+            answered.formUnion(latest.flatMap(\.replies).map(\.questionItemId))
             if let first = latest.first, let overlap = messages.firstIndex(where: { $0.id == first.id }) {
                 messages.replaceSubrange(overlap..., with: latest)
                 if overlap == 0 { cursor = result?.cursor }
@@ -277,9 +406,15 @@ final class CodexSessions {
             var seen = Set(messages.map(\.id))
             messages.insert(contentsOf: page.filter { seen.insert($0.id).inserted }, at: 0)
             cursor = result?.cursor
-        case "turn/start":
+        case "question/answer":
             sending = false
-            if result != nil, draft == request.params["text"] { draft = "" }
+            if result != nil { prompts.removeAll { $0.id == request.params["requestId"] } }
+        case "turn/start", "turn/steer":
+            sending = false
+            if result != nil, let text = request.params["text"] {
+                answered.formUnion(CodexReply.parse(text).map(\.questionItemId))
+                if draft == text { draft = "" }
+            }
         default: break
         }
     }
@@ -291,21 +426,45 @@ final class CodexSessions {
             if selected?.id == id {
                 let wasLoaded = selected?.loaded
                 selected?.state = state
+                if state == "notLoaded" || state == "idle" {
+                    activeTurnID = nil
+                    prompts.removeAll()
+                }
                 if wasLoaded == false && state != "notLoaded" { read() }
             }
             return
         }
         guard id == selected?.id else { return }
         switch method {
-        case "turn/started": selected?.state = "active"
+        case "question/asked":
+            if let prompt = data.prompt, !prompts.contains(where: { $0.id == prompt.id }) {
+                prompts.append(prompt)
+                scrollToLatest += 1
+            }
+        case "serverRequest/resolved":
+            prompts.removeAll { $0.id == data.requestId }
+        case "turn/started":
+            activeTurnID = data.turnId
+            selected?.state = "active"
         case "turn/completed":
+            if let activeTurnID, let turn = data.turnId, turn != activeTurnID { return }
+            activeTurnID = nil
+            prompts.removeAll()
             if selected?.loaded == true { selected?.state = "idle" }
             if data.status == "failed" { issue = "This turn failed. Check Codex on the host." }
             refresh()
         case "item/started", "item/completed":
-            guard let message = data.message else { return }
+            guard var message = data.message else { return }
+            answered.formUnion(message.replies.map(\.questionItemId))
             if let index = messages.lastIndex(where: { $0.id == message.id }) {
-                if method == "item/completed" || messages[index].text.isEmpty { messages[index] = message }
+                let previous = messages[index]
+                message.phase = message.phase ?? previous.phase
+                message.questions = message.questions ?? previous.questions
+                if method == "item/started" {
+                    if previous.tool != nil { return }
+                    if !previous.text.isEmpty { message.text = previous.text }
+                }
+                messages[index] = message
             } else {
                 messages.append(message)
             }

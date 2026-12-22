@@ -74,8 +74,8 @@ impl Slots {
 
         // Lift first, so a finger that goes up in the same frame another comes
         // down frees its slot before the new one looks for a free one.
-        for slot in 0..SLOTS {
-            let Some(id) = self.held[slot] else { continue };
+        for (slot, held) in self.held.iter_mut().enumerate() {
+            let Some(id) = *held else { continue };
             if !points.iter().any(|p| p.id == id) {
                 out.push(Ev::new(
                     EV_ABS,
@@ -87,7 +87,7 @@ impl Slots {
                     AbsoluteAxis::MultitouchTrackingId as u16,
                     -1,
                 ));
-                self.held[slot] = None;
+                *held = None;
             }
         }
 

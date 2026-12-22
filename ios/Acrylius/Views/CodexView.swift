@@ -178,7 +178,10 @@ private struct CodexChatView: View {
             if sessions.loadedPage, let thread = sessions.selected {
                 VStack(spacing: 8) {
                     if thread.loaded {
-                        if !thread.available {
+                        if thread.state == "question" && sessions.prompts.isEmpty && sessions.online && !sessions.reading {
+                            Text("Check Codex on your computer for a pending question.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else if !thread.available {
                             CodexStateLabel(thread: thread).font(.caption)
                         }
                         if sessions.draft.utf8.count > 65536 {
@@ -208,7 +211,8 @@ private struct CodexChatView: View {
     private var composer: some View {
         @Bindable var sessions = sessions
         return HStack(alignment: .bottom, spacing: 10) {
-            TextField("Message Codex", text: $sessions.draft, axis: .vertical)
+            TextField(sessions.steering ? String(localized: "Steer Codex") : String(localized: "Message Codex"),
+                      text: $sessions.draft, axis: .vertical)
                 .lineLimit(1...6)
                 .textFieldStyle(.plain)
                 .focused($editing)
@@ -226,7 +230,7 @@ private struct CodexChatView: View {
                     .frame(width: 44, height: 44)
             }
             .disabled(!sessions.canSend)
-            .accessibilityLabel("Send")
+            .accessibilityLabel(sessions.steering ? Text("Steer Codex") : Text("Send"))
         }
     }
 
@@ -234,7 +238,7 @@ private struct CodexChatView: View {
         ScrollViewReader { reader in
             GeometryReader { viewport in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 20) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         if sessions.cursor != nil {
                             Button(sessions.loadingOlder ? String(localized: "Loading…") : String(localized: "Earlier messages")) {
                                 loadingAnchor = sessions.messages.first?.id
@@ -246,7 +250,24 @@ private struct CodexChatView: View {
                             .font(.subheadline)
                         }
                         ForEach(sessions.messages) { message in
-                            MessageRow(message: message)
+                            if let questions = message.questions {
+                                let pending = sessions.unanswered(in: message)
+                                if pending.isEmpty {
+                                    Text(verbatim: questions.map(\.title).joined(separator: "\n"))
+                                        .font(.callout.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    CodexQuestions(questions: pending, requestID: nil)
+                                }
+                            } else if let tool = message.tool {
+                                CodexToolRow(tool: tool, detail: message.text)
+                            } else {
+                                MessageRow(message: message)
+                                    .padding(.vertical, 6)
+                            }
+                        }
+                        ForEach(sessions.prompts) { prompt in
+                            CodexQuestions(questions: prompt.questions, requestID: prompt.id)
                         }
                         Color.clear.frame(height: 1)
                             .id("end")
@@ -299,13 +320,132 @@ private struct CodexChatView: View {
     }
 }
 
+private struct CodexQuestions: View {
+    @Environment(AppModel.self) private var model
+    let questions: [CodexQuestion]
+    let requestID: String?
+    @State private var values: [String: String] = [:]
+    @State private var custom: [String: String] = [:]
+
+    private var canAnswer: Bool {
+        let sessions = model.codex
+        return sessions.canWrite && (requestID != nil || sessions.steering || sessions.selected?.available == true)
+            && questions.allSatisfy { values[$0.id]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ForEach(questions) { question in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(verbatim: question.title).font(.body.weight(.medium))
+                    ForEach(question.options.indices, id: \.self) { index in
+                        let option = question.options[index]
+                        let selected = values[question.id] == option
+                        Button {
+                            values[question.id] = option
+                            custom[question.id] = nil
+                        } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                                Text(verbatim: option).multilineTextAlignment(.leading)
+                                Spacer(minLength: 0)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                    TextField("Your answer", text: Binding(
+                        get: { custom[question.id] ?? "" },
+                        set: {
+                            custom[question.id] = $0
+                            values[question.id] = $0
+                        }
+                    ), axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1...5)
+                    .accessibilityLabel(Text(verbatim: question.title))
+                }
+            }
+            Button("Submit answers") {
+                model.codex.answer(questions, values: values, requestID: requestID)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!canAnswer)
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 16))
+        .disabled(model.codex.sending)
+    }
+}
+
+private struct CodexToolRow: View {
+    let tool: CodexTool
+    let detail: String
+
+    private var action: (title: LocalizedStringKey, symbol: String) {
+        switch tool.kind {
+        case "read": ("Read file", "doc.text")
+        case "listFiles": ("List files", "folder")
+        case "search": ("Search files", "magnifyingglass")
+        case "commandExecution": ("Command", "terminal")
+        case "fileChange": ("File changes", "pencil")
+        case "webSearch": ("Web search", "globe")
+        case "imageView": ("View image", "photo")
+        case "imageGeneration": ("Generate image", "photo.badge.plus")
+        case "collabAgentToolCall": ("Agent", "person.2")
+        case "sleep": ("Wait", "clock")
+        default: ("Tool", "wrench.and.screwdriver")
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: action.symbol)
+                .frame(width: 18)
+                .accessibilityHidden(true)
+            Text(action.title)
+            if !detail.isEmpty {
+                Text(verbatim: detail)
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
+            switch tool.status {
+            case "inProgress":
+                ProgressView().controlSize(.mini).accessibilityLabel("Working")
+            case "failed":
+                if let code = tool.exitCode, code != 0 {
+                    Text("Exit code \(code)").foregroundStyle(.red)
+                } else {
+                    Text("Failed").foregroundStyle(.red)
+                }
+            case "declined": Text("Declined")
+            case "interrupted": Text("Interrupted")
+            default:
+                if let ms = tool.durationMs, ms >= 100 {
+                    Text(Duration.milliseconds(ms).formatted(.units(allowed: [.seconds], fractionalPart: .show(length: 1))))
+                        .monospacedDigit()
+                }
+                Image(systemName: "checkmark").accessibilityLabel("Done")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct MessageRow: View {
     let message: CodexMessage
 
     var body: some View {
         Group {
             if message.user {
-                Text(verbatim: message.text.isEmpty ? String(localized: "Attachment") : message.text)
+                Text(verbatim: message.text.isEmpty ? String(localized: "Attachment") : message.displayText)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 11)
                     .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 19))
@@ -316,6 +456,19 @@ private struct MessageRow: View {
             } else {
                 let segments = message.text.components(separatedBy: "```")
                 VStack(alignment: .leading, spacing: 12) {
+                    if message.phase == "final_answer" {
+                        HStack(spacing: 10) {
+                            Text("Final answer")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .layoutPriority(1)
+                                .accessibilityAddTraits(.isHeader)
+                            Rectangle().fill(.quaternary).frame(height: 1)
+                        }
+                    } else if message.phase == "partial_answer" {
+                        Text("Partial answer").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    }
                     ForEach(segments.indices, id: \.self) { i in
                         let segment = segments[i]
                         if i.isMultiple(of: 2) {
@@ -350,11 +503,20 @@ private struct MessageRow: View {
                 }
             }
         }
+        .font(message.phase == "commentary" ? .callout : .body)
+        .foregroundStyle(message.phase == "commentary" ? Color.secondary : Color.primary)
+        .padding(.leading, message.phase == "commentary" ? 12 : 0)
+        .overlay(alignment: .leading) {
+            if message.phase == "commentary" {
+                Capsule().fill(.quaternary).frame(width: 2)
+            }
+        }
         .textSelection(.enabled)
-        .accessibilityHint(message.user ? Text("Your message") : Text("Codex reply"))
+        .accessibilityHint(message.phase == "commentary" ? Text("Commentary") :
+            (message.user ? Text("Your message") : Text("Codex reply")))
         .contextMenu {
             Button("Copy message", systemImage: "doc.on.doc") {
-                UIPasteboard.general.string = message.text
+                UIPasteboard.general.string = message.displayText
             }
         }
     }
