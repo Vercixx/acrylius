@@ -4,12 +4,6 @@
 # — but a macOS job is minutes of somebody else's hardware, and a run triggered
 # on every push would be asking to be taken for abuse. Batch the work and
 # dispatch a stage at a time.
-#
-# Both the image and the Xcode inside it are pinned rather than `macos-latest`
-# and a bare `Xcode.app`, so a toolchain bump is a deliberate choice and not a
-# surprise failure. The image carries seven Xcode 26.x versions; naming one is
-# what stops a default change from silently recompiling the app with a different
-# Swift.
 name: ios-ipa
 
 on:
@@ -18,29 +12,22 @@ on:
     tags: ["v*"]
 
 env:
+  XCODE_VERSION: "27.2"
   # Outside target/, which Swatinem/rust-cache prunes as its own.
   XCODEGEN_CACHE: ${{ github.workspace }}/.xcodegen
-  # Xcode derives the compilation cache's location from the DerivedData root,
-  # so `-derivedDataPath build` drags it into the workspace and out again on
-  # the next run. Named outright instead: the cache step, the build and the
-  # check then agree by construction rather than by matching guesses about
-  # where 26.6 would have put it.
   XCODE_CAS: ${{ github.workspace }}/.xcode-cas
 
 jobs:
   ipa:
-    runs-on: macos-26
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
 
       - name: Select Xcode
         run: |
-          sudo xcode-select -s /Applications/Xcode_26.6.app
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
           xcodebuild -version
           swift --version
-          # The iOS 26 SDK is what makes the standard controls adopt Liquid
-          # Glass. Say which one built this, so a report about how the app looks
-          # can be tied to a toolchain.
           xcodebuild -showsdks | grep -i "iphoneos"
 
       - uses: dtolnay/rust-toolchain@stable
@@ -67,11 +54,8 @@ jobs:
       - name: Cache XcodeGen
         uses: actions/cache@v4
         with:
-          # Spelled out rather than ${{ env.XCODEGEN_CACHE }}: it must agree
-          # with the env above, and `with:` is the one place a context is worth
-          # not relying on.
-          path: ${{ github.workspace }}/.xcodegen
-          key: xcodegen-${{ runner.os }}-21ac9944b0ab546a07422dbed86f33dd2ebd76f8
+          path: ${{ env.XCODEGEN_CACHE }}
+          key: xcodegen-${{ runner.os }}-${{ env.XCODE_VERSION }}-21ac9944b0ab546a07422dbed86f33dd2ebd76f8
 
       - name: Generate the Xcode project
         run: |
@@ -100,34 +84,14 @@ jobs:
             | grep -iE "COMPILATION_CACHE|COMPILE_CACHE|EXPLICIT_MODULES" \
             || echo "no compilation-cache settings reported"
 
-      # The only kind of incremental build a fresh runner can actually use.
-      # Xcode 26 keys each compile job by a hash of its inputs — sources,
-      # flags, toolchain — and stores the result in a content-addressed store,
-      # so what carries over is decided by content and not by where the files
-      # came from. Caching DerivedData instead does nothing here: llbuild calls
-      # a file unchanged only if mtime and inode still match, and both are new
-      # for every file actions/checkout writes, so a restored build directory
-      # rebuilds everything and only costs the download.
-      #
-      # Pinned Xcode in the key, next to the Xcode_26.6 selected above. Objects
-      # from another toolchain would never be read — the toolchain is part of
-      # every hash — and this is what stops a bump from dragging them along.
-      #
-      # The run id makes every run save what it restored plus whatever it
-      # compiled that was new; the restore keys walk back to the newest run on
-      # this commit, then this branch. Caches are branch-scoped, so a tag build
-      # sees only the default branch's and should be expected to come up cold.
       - name: Cache the Xcode compilation cache
         uses: actions/cache@v4
         with:
-          # Spelled out rather than ${{ env.XCODE_CAS }}, as with XcodeGen
-          # above: it must agree with the env, and the build setting the Build
-          # step passes, and this is the one place a context is not worth it.
-          path: ${{ github.workspace }}/.xcode-cas
-          key: xcode-cas-${{ runner.os }}-26.6-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ env.XCODE_CAS }}
+          key: xcode-cas-${{ runner.os }}-${{ env.XCODE_VERSION }}-${{ github.sha }}-${{ github.run_id }}
           restore-keys: |
-            xcode-cas-${{ runner.os }}-26.6-${{ github.sha }}-
-            xcode-cas-${{ runner.os }}-26.6-
+            xcode-cas-${{ runner.os }}-${{ env.XCODE_VERSION }}-${{ github.sha }}-
+            xcode-cas-${{ runner.os }}-${{ env.XCODE_VERSION }}-
 
       - name: Build
         run: |
