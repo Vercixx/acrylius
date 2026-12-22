@@ -86,6 +86,7 @@ targets:
           # doing and may not be allowed to compile against. The widget builds
           # no core with effects, so nothing here wants it.
           - "IosEffector.swift"
+          - "CodexSessions.swift"
           # CoreBluetooth. The widget asks nothing and connects to nothing, and
           # linking this would give the extension a permission it can never
           # prompt for — its Info.plist carries no usage description, and an

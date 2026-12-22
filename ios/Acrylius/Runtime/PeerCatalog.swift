@@ -34,6 +34,7 @@ public struct PeerFeatures: Equatable, Sendable {
     /// Whether the peer has announced it can serve the touchpad. Set once, on
     /// connect, the same as the command catalogue and the wake config.
     public var touchpadAvailable = false
+    public var canCodex = false
 
     public init() {}
 
@@ -127,6 +128,7 @@ public struct PeerCatalog: Equatable, Sendable {
                 // Keep what the peer told us — a wake target only matters once
                 // the machine is gone.
                 byPeer[peer]?.session = nil
+                byPeer[peer]?.canCodex = false
                 // `positionMs` treats a nil timestamp as "unknown", so this
                 // freezes the timeline instead of counting it forward forever.
                 byPeer[peer]?.mediaAt = nil
@@ -194,6 +196,9 @@ public struct PeerCatalog: Equatable, Sendable {
                 features.mediaQuerySentAt = nil
                 changed = true
             }
+        } else if cap == capCodex(), ty == "avail" {
+            features.canCodex = true
+            changed = true
         } else if cap == capTouchpad() {
             if ty == "avail" {
                 features.touchpadAvailable = true

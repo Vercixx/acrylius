@@ -14,6 +14,7 @@ import WidgetKit
 final class AppModel {
     var peers: [FfiPeer] = []
     var catalog = PeerCatalog()
+    let codex = CodexSessions()
     var deviceId: String = ""
     var fingerprint: String = ""
     var capsIn: [String] = []
@@ -306,6 +307,16 @@ final class AppModel {
         await send(peer, cap: capSession(), ty: "query", body: Data())
     }
 
+    func openCodex(_ peer: FfiPeer) {
+        guard let runtime else { return }
+        let commands = codex.start(peer: peer.deviceId)
+        Task {
+            for await command in commands {
+                await runtime.submit(command)
+            }
+        }
+    }
+
     func touchpadBegin(_ peer: FfiPeer, wMm: UInt16, hMm: UInt16) async {
         await touchpad(peer, kind: 0, ty: "begin", body: encodeTouchpadBegin(wMm: wMm, hMm: hMm))
     }
@@ -510,6 +521,8 @@ final class AppModel {
     }
 
     private func on(_ event: FfiUiEvent) {
+        codex.ingest(event)
+        if case let .plugin(_, cap, ty, _) = event, cap == capCodex(), ty != "avail" { return }
         if catalog.ingest(event) { publishSnapshot() }
         switch event {
         case let .pairingSas(name, fp, sas):

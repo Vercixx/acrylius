@@ -430,6 +430,12 @@ pub fn cap_touchpad() -> String {
 
 #[uniffi::export]
 #[must_use]
+pub fn cap_codex() -> String {
+    acrylius_core::plugins::codex::CAP.to_string()
+}
+
+#[uniffi::export]
+#[must_use]
 pub fn encode_touchpad_begin(w_mm: u16, h_mm: u16) -> Vec<u8> {
     minicbor::to_vec(touchpad::Begin { w_mm, h_mm }).unwrap_or_default()
 }

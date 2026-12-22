@@ -41,6 +41,7 @@ BindPaths=-/dev/uinput
 # usbmuxd's socket, for the touchpad over USB. The leading "-" keeps the
 # daemon starting while usbmuxd is not running.
 BindReadOnlyPaths=-/run/usbmuxd
+BindReadOnlyPaths=-/tmp/codex-daemon-%U
 ProtectClock=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

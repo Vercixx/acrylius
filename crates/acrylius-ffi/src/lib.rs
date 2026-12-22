@@ -166,6 +166,7 @@ impl AcryliusCore {
         .plugin(share::SharePlugin::default())
         // No Touchpad effect registered: a phone has none of its own to serve.
         .plugin(touchpad::TouchpadPlugin::default())
+        .plugin(acrylius_core::plugins::codex::CodexPlugin::default())
         .restore(records)
         .build();
         Ok(Self {

@@ -343,7 +343,10 @@ fn core(name: &str) -> Core {
 
 /// Pair A and B, leaving both with a persisted record of the other.
 fn paired() -> (Net, DeviceId, DeviceId) {
-    let (a, b) = (core("phone"), core("pc"));
+    pair(core("phone"), core("pc"))
+}
+
+fn pair(a: Core, b: Core) -> (Net, DeviceId, DeviceId) {
     let (a_id, b_id) = (a.device_id(), b.device_id());
     let mut net = Net::new(a, b);
 
@@ -366,6 +369,43 @@ fn paired() -> (Net, DeviceId, DeviceId) {
     net.local(Side::A, LocalCommand::ConfirmPairing { accept: true });
     net.local(Side::B, LocalCommand::ConfirmPairing { accept: true });
     (net, a_id, b_id)
+}
+
+#[test]
+fn codex_history_crosses_a_paired_link_in_both_directions() {
+    use acrylius_core::plugins::codex::{CAP, CodexPlugin};
+    use acrylius_core::vocab::EffectKind;
+
+    let phone = CoreBuilder::new(Identity::generate().unwrap(), CoreConfig::default())
+        .plugin(CodexPlugin::default())
+        .build();
+    let pc = CoreBuilder::new(Identity::generate().unwrap(), CoreConfig::default())
+        .effects([EffectKind::Codex])
+        .plugin(CodexPlugin::server(vec![phone.device_id().to_string()]))
+        .build();
+    let (mut net, phone, pc) = pair(phone, pc);
+    discover(&mut net, Side::A, Side::B);
+    assert!(net.saw(
+        Side::A,
+        |e| matches!(e, UiEvent::Plugin { cap, ty, .. } if cap == CAP && ty == "avail")
+    ));
+    for (from, to, peer) in [(Side::A, Side::B, pc), (Side::B, Side::A, phone)] {
+        net.ui.clear();
+        let payload = vec![b'x'; 100_000];
+        net.local(
+            from,
+            LocalCommand::Plugin {
+                peer,
+                cap: CAP.into(),
+                ty: "json".into(),
+                body: payload.clone(),
+            },
+        );
+        assert!(
+            net.saw(to, |e| matches!(e, UiEvent::Plugin { cap, ty, body, .. }
+            if cap == CAP && ty == "json" && body == &payload))
+        );
+    }
 }
 
 /// A, paired with two computers at once. Returns their ids in order.

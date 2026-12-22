@@ -377,7 +377,11 @@ impl Runtime {
             }
 
             Action::Ui(e) => {
-                tracing::debug!(?e, "ui");
+                if let UiEvent::Plugin { peer, cap, ty, .. } = &e {
+                    tracing::debug!(%peer, %cap, %ty, "plugin event");
+                } else {
+                    tracing::debug!(?e, "ui");
+                }
                 if let Some(ui) = &self.ui {
                     let _ = ui.send(e);
                 }

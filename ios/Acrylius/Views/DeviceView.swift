@@ -26,6 +26,7 @@ struct DeviceView: View {
     @State private var pasted = ""
     @State private var confirmingForget = false
     @State private var touchpadOpen = false
+    @State private var codexOpen = false
 
     private var features: PeerFeatures { model.catalog[peer.deviceId] }
 
@@ -76,6 +77,15 @@ struct DeviceView: View {
             }
 
             MediaSection(peer: peer)
+
+            if features.canCodex && peer.reachable {
+                Section {
+                    Button("Codex sessions", systemImage: "bubble.left.and.text.bubble.right") {
+                        model.openCodex(peer)
+                        codexOpen = true
+                    }
+                }
+            }
 
             if (features.canTouchpad && peer.reachable) || model.usbHost == peer.deviceId {
                 Section {
@@ -149,6 +159,9 @@ struct DeviceView: View {
             }
         }
         .navigationTitle(peer.name)
+        .sheet(isPresented: $codexOpen, onDismiss: { model.codex.end() }) {
+            CodexView(peerID: peer.deviceId)
+        }
         .fullScreenCover(isPresented: $touchpadOpen) { TouchpadView(peer: peer) }
         .task {
             guard peer.reachable else { return }

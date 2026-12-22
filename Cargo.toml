@@ -46,6 +46,8 @@ zbus = "5.19"
 # For the notification signal stream. zbus is built on it but does not
 # re-export it, and a signal stream is only useful with a `StreamExt` in scope.
 futures-lite = "2"
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 wl-clipboard-rs = "0.9"
 # uinput's ioctls and struct layouts. Hand-rolling them over `libc` is about the
 # same amount of code, but a wrong field order corrupts an ioctl silently.

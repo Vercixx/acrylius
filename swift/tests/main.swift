@@ -158,6 +158,7 @@ for cap in [
     "org.acrylius.clipboard/1",
     "org.acrylius.command/1",
     "org.acrylius.wol/1",
+    capCodex(),
 ] {
     check(offered.contains(cap), "a phone advertises \(cap)")
 }
@@ -218,6 +219,12 @@ check(!bPeersAfter.contains { $0.deviceId == mId }, "bravo did not learn the str
 // Driven by what a peer announced, not the handshake — an exchangeable
 // capability isn't the same as a feature the peer actually has.
 var catalog = PeerCatalog()
+let codexAvailable = FfiUiEvent.plugin(peer: "desktop", cap: capCodex(), ty: "avail", body: Data())
+catalog.ingest(codexAvailable)
+check(catalog["desktop"].canCodex && !catalog["other"].canCodex, "only the serving peer offers Codex")
+catalog.ingest(.peerUnreachable(peer: "desktop"))
+check(!catalog["desktop"].canCodex, "a reconnect must announce access again")
+catalog.ingest(.revoked(peer: "desktop"))
 check(!catalog["someone"].canLock, "an unknown peer offers nothing")
 check(!catalog["someone"].canRunCommands, "and no commands")
 
@@ -395,6 +402,74 @@ check(BuildInfo.from(["ACRBuildCommit": "abc123", "ACRBuildDate": "not a date"])
       "and the commit is still worth showing on its own")
 check(BuildInfo.from(["ACRBuildDate": "2026-08-29T18:20:49.123Z"]).builtAt != nil,
       "fractional seconds parse too, since `date` can emit them")
+
+@MainActor
+func testCodex() async {
+    let sessions = CodexSessions()
+    var commands = sessions.start(peer: "desktop").makeAsyncIterator()
+    func incoming(_ json: String, peer: String = "desktop") {
+        sessions.ingest(.plugin(peer: peer, cap: capCodex(), ty: "json", body: Data(json.utf8)))
+    }
+
+    func expectCommand(_ ty: String, _ method: String? = nil) async {
+        guard case let .pluginCommand(peer, cap, kind, body) = await commands.next(isolation: MainActor.shared) else {
+            fatalError("missing Codex command")
+        }
+        check(peer == "desktop" && cap == capCodex() && kind == ty, "Codex sends \(ty) to the selected peer")
+        if let method {
+            let request = try! JSONSerialization.jsonObject(with: body) as! [String: Any]
+            check(request["method"] as? String == method, "Codex sends \(method)")
+        }
+    }
+
+    await expectCommand("open")
+    incoming(#"{"method":"ready"}"#, peer: "other")
+    check(!sessions.online, "another peer cannot supply Codex data")
+    incoming(#"{"method":"ready"}"#)
+    await expectCommand("json", "thread/list")
+    let recent = #"{"id":"a","title":"Sample","project":"Example","updatedAt":10,"state":"notLoaded","writable":true}"#
+    let live = recent.replacingOccurrences(of: "notLoaded", with: "idle")
+    let message = #"{"id":"m","text":"Hello","user":true}"#
+    incoming(#"{"id":1,"result":{"threads":[\#(recent)]}}"#)
+    sessions.open(sessions.threads[0])
+    await expectCommand("json", "thread/read")
+    incoming(#"{"id":2,"result":{"thread":\#(recent),"messages":[\#(message)]}}"#)
+    sessions.draft = "Continue"
+    sessions.send()
+    check(!sessions.canSend && !sessions.sending, "preview cannot send or resume implicitly")
+    sessions.read(resume: true)
+    await expectCommand("json", "thread/resume")
+    incoming(#"{"id":3,"result":{"thread":\#(live),"messages":[\#(message)],"cursor":"older"}}"#)
+    sessions.earlier()
+    await expectCommand("json", "thread/turns/list")
+    incoming(#"{"id":4,"result":{"messages":[{"id":"old","text":"First","user":false},\#(message)]}}"#)
+    check(sessions.messages.map(\.id) == ["old", "m"] && sessions.cursor == nil, "history has no overlap")
+    sessions.send()
+    sessions.send()
+    await expectCommand("json", "turn/start")
+    incoming(#"{"id":5,"result":{}}"#)
+    check(sessions.draft.isEmpty, "successful send clears the draft")
+    incoming(#"{"method":"item/agentMessage/delta","params":{"threadId":"a","itemId":"n","delta":"Hi"}}"#)
+    incoming(#"{"method":"item/agentMessage/delta","params":{"threadId":"other","itemId":"n","delta":"bad"}}"#)
+    incoming(#"{"method":"item/agentMessage/delta","params":{"threadId":"a","itemId":"n","delta":"!"}}"#)
+    check(sessions.messages.last?.text == "Hi!", "only the selected thread streams")
+    sessions.draft = "Another"
+    incoming(#"{"method":"thread/status/changed","params":{"threadId":"a","state":"approval"}}"#)
+    check(!sessions.canSend, "pending approvals block input")
+    incoming(#"{"method":"thread/status/changed","params":{"threadId":"a","state":"idle"}}"#)
+    sessions.send()
+    await expectCommand("json", "turn/start")
+    sessions.ingest(.peerUnreachable(peer: "desktop"))
+    check(sessions.issue != nil && sessions.draft == "Another" && !sessions.canSend, "an uncertain send keeps the draft")
+    sessions.ingest(codexAvailable)
+    await expectCommand("open")
+    incoming(#"{"method":"ready"}"#)
+    await expectCommand("json", "thread/list")
+    await expectCommand("json", "thread/read")
+    sessions.ingest(.revoked(peer: "desktop"))
+    check(sessions.messages.isEmpty && sessions.threads.isEmpty && sessions.draft.isEmpty, "revocation clears Codex data")
+}
+await testCodex()
 
 await alpha.stop(); await bravo.stop(); await mallory.stop()
 

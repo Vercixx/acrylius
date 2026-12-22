@@ -265,6 +265,7 @@ pub enum EffectKind {
     /// no capability, since the sender reads its own bytes.
     Share,
     Touchpad,
+    Codex,
     Custom,
 }
 

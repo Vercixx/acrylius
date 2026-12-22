@@ -16,6 +16,7 @@ pub struct Config {
     pub port: u16,
     pub wol: WolConfig,
     pub clipboard: ClipboardConfig,
+    pub codex: CodexConfig,
     pub session: SessionConfig,
     pub share: ShareConfig,
     pub ble: BleConfig,
@@ -23,6 +24,12 @@ pub struct Config {
     pub pair: PairConfig,
     /// Commands a paired device may run, keyed by the id that travels.
     pub commands: BTreeMap<String, CommandSpec>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodexConfig {
+    pub peers: Vec<String>,
 }
 
 /// Whether this machine answers pairing attempts at all.
@@ -206,6 +213,7 @@ impl Default for Config {
             port: acrylius_proto::DEFAULT_PORT,
             wol: WolConfig::default(),
             clipboard: ClipboardConfig::default(),
+            codex: CodexConfig::default(),
             session: SessionConfig::default(),
             share: ShareConfig::default(),
             ble: BleConfig::default(),
@@ -250,6 +258,14 @@ impl Config {
             Err(e) => return Err(e.into()),
         };
         let config: Self = toml::from_str(&text)?;
+        for id in &config.codex.peers {
+            acrylius_proto::ids::DeviceId::parse(id).map_err(|_| {
+                anyhow::anyhow!(acryliusd::tr!(
+                    "codex.peers requires full Acrylius device IDs",
+                    "В codex.peers нужны полные идентификаторы устройств Acrylius"
+                ))
+            })?;
+        }
         config
             .catalog()
             .validate()
@@ -315,6 +331,7 @@ mod tests {
     #[test]
     fn defaults_are_usable_without_a_file() {
         let c = Config::default();
+        assert!(c.codex.peers.is_empty());
         assert!(
             c.commands.is_empty(),
             "nothing is runnable until someone says so"

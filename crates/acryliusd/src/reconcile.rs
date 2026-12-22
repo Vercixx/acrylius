@@ -117,6 +117,8 @@ const HINTS: &str = r#"
 #   send        forward what happens here to paired devices.
 #   receive     apply what they send.
 #
+# [codex]
+#   peers       full IDs from `acryliusctl device list` allowed to read and send messages in Codex sessions.
 # [session]
 #   lock_command, unlock_command
 #               argv vectors, run with no shell. Leave empty to use logind.

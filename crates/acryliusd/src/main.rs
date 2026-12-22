@@ -6,6 +6,7 @@
 //! needs no sudo, no setuid binary and no polkit rule. Nothing here requires
 //! privilege, which is what lets the systemd unit be locked down hard.
 
+mod codex;
 mod config;
 mod control;
 mod files;
@@ -361,6 +362,16 @@ fn run_config_action(action: &ConfigAction, path: &std::path::Path) -> anyhow::R
                 "{}",
                 tr!("  commands   {}", "  команды    {}", cfg.commands.len())
             );
+            if !cfg.codex.peers.is_empty() {
+                println!(
+                    "{}",
+                    tr!(
+                        "  Codex devices   {}",
+                        "  Устройства Codex   {}",
+                        cfg.codex.peers.len()
+                    )
+                );
+            }
             println!(
                 "{}",
                 tr!(
@@ -489,6 +500,9 @@ async fn main() -> anyhow::Result<()> {
     if bulk.is_some() {
         kinds.push(acrylius_core::vocab::EffectKind::Share);
     }
+    if !cfg.codex.peers.is_empty() {
+        kinds.push(acrylius_core::vocab::EffectKind::Codex);
+    }
     tracing::info!(?kinds, "this machine can");
 
     let core = CoreBuilder::new(
@@ -517,6 +531,9 @@ async fn main() -> anyhow::Result<()> {
     .plugin(media::MediaPlugin::default())
     .plugin(share::SharePlugin::default())
     .plugin(touchpad::TouchpadPlugin::default())
+    .plugin(acrylius_core::plugins::codex::CodexPlugin::server(
+        cfg.codex.peers.clone(),
+    ))
     .restore(peers)
     .build();
 
@@ -609,8 +626,12 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let names = devices.clone();
+    let mut codex = codex::Bridge::new(rt.events());
     tokio::spawn(async move {
         while let Some(e) = ui_mpsc_rx.recv().await {
+            if codex.handle(&e) {
+                continue;
+            }
             // None until the connection lands; a question in that window goes
             // unprompted, acryliusctl still answers it either way.
             let prompter = prompter.get().and_then(Option::as_ref);

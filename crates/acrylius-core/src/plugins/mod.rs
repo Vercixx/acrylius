@@ -2,6 +2,7 @@
 //! [`Plugin`](crate::plugin::Plugin) and [`Cx`](crate::plugin::Cx).
 
 pub mod clipboard;
+pub mod codex;
 pub mod command;
 pub mod media;
 pub mod ping;
