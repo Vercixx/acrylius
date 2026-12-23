@@ -8,7 +8,7 @@ final class CodexAlerts {
     let keepAlive = CodexKeepAlive()
     private let center = UNUserNotificationCenter.current()
     private let identifier = "codex.session"
-    private var activity: Activity<CodexActivity>?
+    private var activityID: String?
     private var pending: Task<Void, Never>?
     private var renewal: Task<Void, Never>?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -18,8 +18,10 @@ final class CodexAlerts {
     }
 
     init() {
-        for old in Activity<CodexActivity>.activities {
-            Task { await old.end(nil, dismissalPolicy: .immediate) }
+        pending = Task.detached {
+            for old in Activity<CodexActivity>.activities {
+                await old.end(nil, dismissalPolicy: .immediate)
+            }
         }
     }
 
@@ -78,13 +80,17 @@ final class CodexAlerts {
         }
     }
 
+    private nonisolated static func activity(withID id: String?) -> sending Activity<CodexActivity>? {
+        guard let id else { return nil }
+        return Activity<CodexActivity>.activities.first { $0.id == id }
+    }
+
     private func publish(_ progress: CodexProgress?, alert: Bool) async {
         defer { if progress != .working { finishBackgroundTask() } }
+        let activity = Self.activity(withID: activityID)
         guard let progress else {
-            if let activity {
-                self.activity = nil
-                await activity.end(nil, dismissalPolicy: .immediate)
-            }
+            activityID = nil
+            await activity?.end(nil, dismissalPolicy: .immediate)
             clearNotifications()
             return
         }
@@ -97,15 +103,15 @@ final class CodexAlerts {
             state: CodexActivity.ContentState(progress: progress, updated: Date()),
             staleDate: background && !progress.finished ? Date().addingTimeInterval(keepAlive.active ? 90 : 30) : nil
         )
-        if let activity {
+        if activityID != nil {
             if progress.finished {
-                self.activity = nil
-                await activity.end(content, dismissalPolicy: .after(Date().addingTimeInterval(15)))
+                activityID = nil
+                await activity?.end(content, dismissalPolicy: .after(Date().addingTimeInterval(15)))
             } else {
-                await activity.update(content)
+                await activity?.update(content)
             }
         } else if !background, !progress.finished, ActivityAuthorizationInfo().areActivitiesEnabled {
-            activity = try? Activity.request(attributes: CodexActivity(), content: content, pushType: nil)
+            activityID = try? Activity.request(attributes: CodexActivity(), content: content, pushType: nil).id
         }
 
         if background && enabled && alert {
