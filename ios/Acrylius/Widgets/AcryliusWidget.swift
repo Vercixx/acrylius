@@ -320,6 +320,7 @@ struct WakeTargetProvider: ControlValueProvider {
 struct AcryliusWidgets: WidgetBundle {
     var body: some Widget {
         StatusWidget()
+        CodexLiveActivity()
         // Controls arrived in iOS 18; the app's floor is 17.
         if #available(iOS 18.0, *) {
             WakeControl()

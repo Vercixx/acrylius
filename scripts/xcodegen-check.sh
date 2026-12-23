@@ -68,6 +68,8 @@ membership() {
 # BLETransport links CoreBluetooth — in the widget that is a permission the
 # extension can never prompt for.
 for pair in "AcryliusWidget.swift:one target" "Shortcuts.swift:one target" \
+            "CodexActivity.swift:both targets" "CodexLiveActivity.swift:one target" \
+            "CodexAlerts.swift:one target" "CodexKeepAlive.swift:one target" \
             "IosEffector.swift:one target" "BLETransport.swift:one target" \
             "PCEntity.swift:both targets" \
             "SharedContainer.swift:both targets"; do

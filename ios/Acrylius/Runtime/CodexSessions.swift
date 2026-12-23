@@ -149,6 +149,39 @@ final class CodexSessions {
     @ObservationIgnored private var pending: [Int: CodexRequest] = [:]
     @ObservationIgnored private var drafts: [String: String] = [:]
     @ObservationIgnored private var duringRead: [CodexFrame] = []
+    @ObservationIgnored var onProgress: ((CodexProgress?, Bool) -> Void)?
+    @ObservationIgnored var onTurnRunning: ((Bool) -> Void)?
+    private(set) var progress: CodexProgress?
+    private(set) var turnRunning = false {
+        didSet { if turnRunning != oldValue { onTurnRunning?(turnRunning) } }
+    }
+
+    private func report(_ next: CodexProgress?, live: Bool = false) {
+        turnRunning = next == .working && activeTurnID != nil
+        guard progress != next else { return }
+        progress = next
+        onProgress?(next, live && next != nil && next != .working)
+    }
+
+    private func updateProgress(live: Bool = true, completion: String? = nil) {
+        guard let selected, selected.loaded, loadedPage else { return report(nil) }
+        if completion == "failed" {
+            report(.failed, live: live)
+        } else if completion == "interrupted" {
+            report(.interrupted, live: live)
+        } else if selected.state == "approval" {
+            report(.approval, live: live)
+        } else if selected.state == "question" || !prompts.isEmpty ||
+                    messages.contains(where: { $0.questions != nil && !unanswered(in: $0).isEmpty }) {
+            report(.question, live: live)
+        } else if completion != nil {
+            report(.completed, live: live)
+        } else if selected.state == "active" || activeTurnID != nil {
+            report(.working)
+        } else {
+            report(nil)
+        }
+    }
 
     func start(peer: String) -> AsyncStream<FfiEvent> {
         end()
@@ -228,6 +261,7 @@ final class CodexSessions {
     }
 
     private func disconnected() {
+        report(nil)
         expandedTools.removeAll()
         prompts.removeAll()
         activeTurnID = nil
@@ -297,6 +331,7 @@ final class CodexSessions {
 
     func close() {
         guard let selected else { return }
+        report(nil)
         drafts[selected.id] = draft.isEmpty ? nil : draft
         pending = pending.filter { $0.value.method == "thread/list" }
         duringRead.removeAll()
@@ -324,6 +359,7 @@ final class CodexSessions {
     private func sendText(_ text: String) {
         guard let selected else { return }
         sending = true
+        if !steering { report(.working) }
         issue = nil
         scrollToLatest += 1
         var params = ["threadId": selected.id, "text": text]
@@ -411,6 +447,7 @@ final class CodexSessions {
             defer { updates.forEach(receive) }
             guard let thread = result?.thread, let page = result?.messages else {
                 loadedPage = false
+                report(nil)
                 return
             }
             selected = thread
@@ -427,6 +464,7 @@ final class CodexSessions {
                 cursor = result?.cursor
             }
             loadedPage = true
+            updateProgress(live: false)
         case "thread/turns/list":
             loadingOlder = false
             guard let page = result?.messages else { return }
@@ -438,12 +476,18 @@ final class CodexSessions {
             expandedTools[item] = .loaded(result?.details)
         case "question/answer":
             sending = false
-            if result != nil { prompts.removeAll { $0.id == request.params["requestId"] } }
+            if result != nil {
+                prompts.removeAll { $0.id == request.params["requestId"] }
+                updateProgress()
+            }
         case "turn/start", "turn/steer":
             sending = false
             if result != nil, let text = request.params["text"] {
                 answered.formUnion(CodexReply.parse(text).map(\.questionItemId))
                 if draft == text { draft = "" }
+                if progress == .question { updateProgress() }
+            } else if request.method == "turn/start" {
+                updateProgress(live: false)
             }
         default: break
         }
@@ -457,10 +501,12 @@ final class CodexSessions {
                 let wasLoaded = selected?.loaded
                 selected?.state = state
                 if state == "notLoaded" || state == "idle" {
+                    turnRunning = false
                     activeTurnID = nil
                     prompts.removeAll()
                 }
                 if wasLoaded == false && state != "notLoaded" { read() }
+                if state != "idle" { updateProgress() }
             }
             return
         }
@@ -470,18 +516,22 @@ final class CodexSessions {
             if let prompt = data.prompt, !prompts.contains(where: { $0.id == prompt.id }) {
                 prompts.append(prompt)
                 scrollToLatest += 1
+                updateProgress()
             }
         case "serverRequest/resolved":
             prompts.removeAll { $0.id == data.requestId }
+            updateProgress()
         case "turn/started":
             activeTurnID = data.turnId
             selected?.state = "active"
+            updateProgress()
         case "turn/completed":
             if let activeTurnID, let turn = data.turnId, turn != activeTurnID { return }
             activeTurnID = nil
             prompts.removeAll()
             if selected?.loaded == true { selected?.state = "idle" }
             if data.status == "failed" { issue = "This turn failed. Check Codex on the host." }
+            if progress?.finished == false { updateProgress(completion: data.status ?? "completed") }
             refresh()
         case "item/started", "item/completed":
             guard var message = data.message else { return }
@@ -501,6 +551,7 @@ final class CodexSessions {
             } else {
                 messages.append(message)
             }
+            if message.questions != nil || (message.user && progress == .question) { updateProgress() }
         case "item/agentMessage/delta":
             guard let key = data.itemId, let delta = data.delta else { return }
             if let index = messages.lastIndex(where: { $0.id == key }) {

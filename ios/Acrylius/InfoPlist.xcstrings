@@ -29,6 +29,13 @@
         "ru" : { "stringUnit" : { "state" : "translated", "value" : "Face ID подтверждает, что это вы, перед разблокировкой ПК." } }
       }
     },
+    "NSLocationWhenInUseUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Acrylius uses approximate location updates to keep the connection open while Codex works. It discards every update. This may use more battery." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Acrylius запрашивает примерное местоположение, чтобы поддерживать связь во время работы Codex. Приложение сразу отбрасывает эти данные. Расход заряда может увеличиться." } }
+      }
+    },
     "NSLocalNetworkUsageDescription" : {
       "extractionState" : "manual",
       "localizations" : {

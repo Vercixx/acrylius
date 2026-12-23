@@ -13,7 +13,9 @@ struct AcryliusApp: App {
                 .task { await model.start() }
                 // On the root, not a tab: off-screen tabs get no lifecycle.
                 .onChange(of: scenePhase) { was, now in
+                    if now == .background { model.codexAlerts.enterBackground(model.codex) }
                     guard now == .active, was != .active else { return }
+                    model.codexAlerts.enterForeground(model.codex)
                     Task { await model.cameToForeground() }
                 }
         }

@@ -15,6 +15,7 @@ final class AppModel {
     var peers: [FfiPeer] = []
     var catalog = PeerCatalog()
     let codex = CodexSessions()
+    let codexAlerts = CodexAlerts()
     var deviceId: String = ""
     var fingerprint: String = ""
     var capsIn: [String] = []
@@ -131,6 +132,8 @@ final class AppModel {
 
     func start() async {
         guard runtime == nil else { return }
+        codex.onProgress = codexAlerts.update
+        codex.onTurnRunning = codexAlerts.keepAlive.setRunning
         #if canImport(Network)
             if touchpadServer == nil {
                 let server = TouchpadServer { [weak self] host in

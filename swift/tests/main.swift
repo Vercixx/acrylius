@@ -462,6 +462,8 @@ func testCodex() async {
     check(sessions.messages.map(\.id) == ["old", "m"] && sessions.cursor == nil, "history has no overlap")
     sessions.send()
     sessions.send()
+    check(sessions.progress == .working, "sending starts the activity before the PC replies")
+    check(!sessions.turnRunning, "sending alone does not start background location")
     await expectCommand("json", "turn/start")
     incoming(#"{"id":5,"result":{}}"#)
     check(sessions.draft.isEmpty, "successful send clears the draft")
@@ -485,10 +487,68 @@ func testCodex() async {
     await expectCommand("json", "thread/read")
     incoming(#"{"id":8,"result":{"thread":\#(live),"messages":[\#(message)]}}"#)
     check(sessions.canSend && sessions.draft == "Another" && !sessions.sending, "reconnecting restores the draft without resending")
+    sessions.send()
+    await expectCommand("json", "turn/start")
+    incoming(#"{"id":9,"error":{"message":"Unavailable"}}"#)
+    check(sessions.progress == nil && sessions.draft == "Another", "a rejected send ends the activity and preserves the draft")
     sessions.ingest(.revoked(peer: "desktop"))
     check(sessions.messages.isEmpty && sessions.threads.isEmpty && sessions.draft.isEmpty, "revocation clears Codex data")
 }
 await testCodex()
+
+@MainActor
+func testCodexProgress() {
+    let sessions = CodexSessions()
+    var alerts: [CodexProgress] = []
+    var running: [Bool] = []
+    sessions.onTurnRunning = { running.append($0) }
+    sessions.onProgress = { state, notify in
+        if notify, let state { alerts.append(state) }
+    }
+    _ = sessions.start(peer: "desktop")
+    func incoming(_ json: String) {
+        sessions.ingest(.plugin(peer: "desktop", cap: capCodex(), ty: "json", body: Data(json.utf8)))
+    }
+    incoming(#"{"method":"ready"}"#)
+    let thread = #"{"id":"a","title":"Test","project":"Example","updatedAt":10,"state":"question","writable":true}"#
+    incoming(#"{"id":1,"result":{"threads":[\#(thread)]}}"#)
+    sessions.open(sessions.threads[0])
+    incoming(#"{"id":2,"result":{"thread":\#(thread),"turnId":"t","messages":[]}}"#)
+    check(sessions.progress == .question && alerts.isEmpty, "opening a waiting turn shows status without a notification")
+    check(running.isEmpty, "a waiting turn does not start keep-alive")
+    incoming(#"{"method":"thread/status/changed","params":{"threadId":"a","state":"active"}}"#)
+    incoming(#"{"method":"thread/status/changed","params":{"threadId":"other","state":"approval"}}"#)
+    check(sessions.progress == .working, "only the selected conversation updates the Live Activity")
+    incoming(#"{"method":"thread/status/changed","params":{"threadId":"a","state":"approval"}}"#)
+    incoming(#"{"method":"thread/status/changed","params":{"threadId":"a","state":"question"}}"#)
+    incoming(#"{"method":"question/asked","params":{"threadId":"a","prompt":{"id":"9","questions":[]}}}"#)
+    check(alerts == [.approval, .question], "a prompt and its status produce one alert")
+    check(running == [true, false], "keep-alive pauses for approval and stays off during questions")
+    incoming(#"{"method":"thread/status/changed","params":{"threadId":"a","state":"active"}}"#)
+    incoming(#"{"method":"serverRequest/resolved","params":{"threadId":"a","requestId":"9"}}"#)
+    incoming(#"{"method":"turn/completed","params":{"threadId":"a","turnId":"old","status":"failed"}}"#)
+    check(sessions.progress == .working && alerts.count == 2, "stale completions cannot end a newer activity")
+    incoming(#"{"method":"thread/status/changed","params":{"threadId":"a","state":"idle"}}"#)
+    check(running == [true, false, true, false], "idle stops keep-alive before completion arrives")
+    let end = #"{"method":"turn/completed","params":{"threadId":"a","turnId":"t","status":"completed"}}"#
+    incoming(end)
+    incoming(end)
+    check(sessions.progress == .completed && alerts == [.approval, .question, .completed],
+          "idle before completion and duplicate delivery produce one reply alert")
+    for outcome in [CodexProgress.failed, .interrupted] {
+        incoming(#"{"method":"turn/started","params":{"threadId":"a","turnId":"next"}}"#)
+        incoming(#"{"method":"turn/completed","params":{"threadId":"a","turnId":"next","status":"\#(outcome.rawValue)"}}"#)
+        check(sessions.progress == outcome && alerts.last == outcome && outcome.finished,
+              "ends the activity on \(outcome.rawValue)")
+        check(running.suffix(2) == [true, false], "a finished turn stops keep-alive")
+    }
+    incoming(#"{"method":"turn/started","params":{"threadId":"a","turnId":"last"}}"#)
+    sessions.ingest(.peerUnreachable(peer: "desktop"))
+    check(sessions.progress == nil && alerts.count == 5, "a lost connection clears progress without a false reply")
+    check(running.count == 10 && running.last == false, "disconnecting stops keep-alive")
+    sessions.end()
+}
+testCodexProgress()
 
 @MainActor
 func testCodexToolDetails() async {
@@ -570,11 +630,13 @@ func testActiveCodexTurn() async {
     incoming(#"{"method":"item/completed","params":{"threadId":"a","message":{"id":"t/q","text":"Which?","user":false,"questions":\#(questions)}}}"#)
     let question = sessions.messages.last!
     let pending = sessions.unanswered(in: question)
+    check(sessions.progress == .question, "an asynchronous question updates the Live Activity")
     check(pending.count == 2 && pending[0].options == ["A", "B"], "choices and free text arrive together")
     sessions.answer(pending, values: ["q1": "A"], requestID: nil)
     check(!sessions.sending, "a partial form stays open")
     sessions.answer(pending, values: ["q1": "B", "q2": "Custom"], requestID: nil)
     incoming(#"{"id":4,"result":{}}"#)
+    check(sessions.progress == .working, "an answered question returns to working")
     check(sessions.unanswered(in: question).isEmpty && !sessions.draft.isEmpty, "answering preserves the composer")
     incoming(#"{"method":"thread/status/changed","params":{"threadId":"a","state":"question"}}"#)
     incoming(#"{"method":"question/asked","params":{"threadId":"a","prompt":{"id":"9","questions":\#(questions)}}}"#)
@@ -592,6 +654,8 @@ func testActiveCodexTurn() async {
     incoming(#"{"method":"turn/started","params":{"threadId":"a","turnId":"second"}}"#)
     sessions.send()
     sessions.end()
+    check(sessions.progress == nil, "leaving Codex clears the Live Activity")
+    check(!sessions.turnRunning, "closing the conversation stops keep-alive")
     var sent: [[String: Any]] = []
     for await command in commands {
         if case let .pluginCommand(_, _, "json", body) = command {

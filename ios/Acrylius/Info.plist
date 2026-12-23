@@ -40,6 +40,16 @@
 
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>location</string>
+    </array>
+    <key>NSLocationDefaultAccuracyReduced</key>
+    <true/>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Acrylius uses approximate location updates to keep the connection open while Codex works. It discards every update. This may use more battery.</string>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UIApplicationSupportsIndirectInputEvents</key>

@@ -141,12 +141,14 @@ private struct CodexChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let peerID: String
     @State private var following = true
+    @State private var confirmKeepAlive = false
     @State private var loadingAnchor: String?
     @FocusState private var editing: Bool
 
     private var sessions: CodexSessions { model.codex }
 
     var body: some View {
+        @Bindable var keepAlive = model.codexAlerts.keepAlive
         VStack(spacing: 0) {
             if !sessions.online {
                 CodexNotice(peerID: peerID).padding()
@@ -175,6 +177,47 @@ private struct CodexChatView: View {
         }
         .navigationTitle(sessions.selected.flatMap { $0.title.isEmpty ? nil : $0.title } ?? String(localized: "Session"))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            Button {
+                if keepAlive.enabled {
+                    keepAlive.setEnabled(false)
+                } else {
+                    confirmKeepAlive = true
+                }
+            } label: {
+                if keepAlive.enabled {
+                    Label("Turn off background location", systemImage: "location.fill")
+                } else {
+                    Label("Keep Codex connected", systemImage: "location")
+                }
+            }
+            .confirmationDialog("Keep Codex connected", isPresented: $confirmKeepAlive, titleVisibility: .visible) {
+                Button("Use approximate location") { keepAlive.setEnabled(true) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Use location updates only while Codex is working to stay connected when the screen locks. Acrylius discards each update. This may use more battery.")
+            }
+            Button {
+                Task {
+                    let enabling = !model.codexAlerts.enabled
+                    await model.codexAlerts.toggle()
+                    if enabling && !model.codexAlerts.enabled {
+                        sessions.issue = "Allow notifications for Acrylius in Settings."
+                    }
+                }
+            } label: {
+                if model.codexAlerts.enabled {
+                    Label("Turn off Codex notifications", systemImage: "bell.fill")
+                } else {
+                    Label("Turn on Codex notifications", systemImage: "bell")
+                }
+            }
+        }
+        .alert("Background location is unavailable", isPresented: $keepAlive.unavailable) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Check location access for Acrylius in Settings.")
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if sessions.loadedPage, let thread = sessions.selected {
                 VStack(spacing: 8) {
