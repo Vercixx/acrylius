@@ -76,6 +76,12 @@ struct CodexTool: Decodable, Equatable {
     let status: String
     let exitCode: Int?
     let durationMs: Int?
+    let hasDetails: Bool?
+}
+
+struct CodexToolDetails: Decodable {
+    let input: String?
+    let output: String?
 }
 
 struct CodexFrame: Decodable {
@@ -91,6 +97,7 @@ struct CodexFrame: Decodable {
         let threads: [CodexConversation]?
         let thread: CodexConversation?
         let messages: [CodexMessage]?
+        let details: CodexToolDetails?
         let cursor: String?
         let threadId: String?
         let turnId: String?
@@ -112,9 +119,15 @@ private struct CodexRequest: Encodable {
 
 @MainActor @Observable
 final class CodexSessions {
+    enum ToolDisplay {
+        case loading
+        case loaded(CodexToolDetails?)
+    }
+
     private(set) var threads: [CodexConversation] = []
     private(set) var selected: CodexConversation?
     private(set) var messages: [CodexMessage] = []
+    private(set) var expandedTools: [String: ToolDisplay] = [:]
     private(set) var prompts: [CodexPrompt] = []
     private(set) var activeTurnID: String?
     private var answered = Set<String>()
@@ -215,6 +228,7 @@ final class CodexSessions {
     }
 
     private func disconnected() {
+        expandedTools.removeAll()
         prompts.removeAll()
         activeTurnID = nil
         connecting = false
@@ -269,6 +283,18 @@ final class CodexSessions {
         request("thread/turns/list", ["threadId": selected.id, "cursor": cursor])
     }
 
+    func setToolExpanded(_ id: String, _ expanded: Bool) {
+        pending = pending.filter { $0.value.params["itemId"] != id }
+        guard expanded else {
+            expandedTools[id] = nil
+            return
+        }
+        guard online, let selected,
+              messages.contains(where: { $0.id == id && $0.tool?.hasDetails == true }) else { return }
+        expandedTools[id] = .loading
+        request("tool/read", ["threadId": selected.id, "itemId": id])
+    }
+
     func close() {
         guard let selected else { return }
         drafts[selected.id] = draft.isEmpty ? nil : draft
@@ -278,6 +304,7 @@ final class CodexSessions {
         self.selected = nil
         cursor = nil
         messages = []
+        expandedTools.removeAll()
         prompts.removeAll()
         answered.removeAll()
         activeTurnID = nil
@@ -406,6 +433,9 @@ final class CodexSessions {
             var seen = Set(messages.map(\.id))
             messages.insert(contentsOf: page.filter { seen.insert($0.id).inserted }, at: 0)
             cursor = result?.cursor
+        case "tool/read":
+            guard let item = request.params["itemId"] else { return }
+            expandedTools[item] = .loaded(result?.details)
         case "question/answer":
             sending = false
             if result != nil { prompts.removeAll { $0.id == request.params["requestId"] } }
@@ -465,6 +495,9 @@ final class CodexSessions {
                     if !previous.text.isEmpty { message.text = previous.text }
                 }
                 messages[index] = message
+                if method == "item/completed", expandedTools[message.id] != nil {
+                    setToolExpanded(message.id, true)
+                }
             } else {
                 messages.append(message)
             }

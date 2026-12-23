@@ -475,6 +475,57 @@ func testCodex() async {
 await testCodex()
 
 @MainActor
+func testCodexToolDetails() async {
+    let sessions = CodexSessions()
+    let commands = sessions.start(peer: "desktop")
+    func incoming(_ json: String) {
+        sessions.ingest(.plugin(peer: "desktop", cap: capCodex(), ty: "json", body: Data(json.utf8)))
+    }
+
+    incoming(#"{"method":"ready"}"#)
+    let thread = #"{"id":"a","title":"Test","project":"Example","updatedAt":10,"state":"notLoaded","writable":true}"#
+    incoming(#"{"id":1,"result":{"threads":[\#(thread)]}}"#)
+    sessions.open(sessions.threads[0])
+    let tool = #"{"id":"t/c","text":"","user":false,"tool":{"kind":"commandExecution","status":"completed","hasDetails":true}}"#
+    incoming(#"{"id":2,"result":{"thread":\#(thread),"messages":[\#(tool)]}}"#)
+    check(sessions.expandedTools.isEmpty, "history loads without tool inputs or outputs")
+    sessions.setToolExpanded("t/c", true)
+    sessions.setToolExpanded("t/c", false)
+    incoming(#"{"id":3,"result":{"details":{"input":"late","output":"discard"}}}"#)
+    check(sessions.expandedTools.isEmpty, "a late response cannot reopen a collapsed tool")
+    sessions.setToolExpanded("t/c", true)
+    incoming(#"{"id":4,"result":{"details":{"input":"printf hello","output":"hello\n"}}}"#)
+    guard case let .loaded(details) = sessions.expandedTools["t/c"] else { fatalError("missing details") }
+    check(details?.input == "printf hello" && details?.output == "hello\n",
+          "an inactive session can show a tool's input and output")
+    sessions.setToolExpanded("t/c", false)
+    check(sessions.expandedTools.isEmpty, "collapsing a tool clears its details")
+    let active = tool.replacingOccurrences(of: "completed", with: "inProgress")
+        .replacingOccurrences(of: "t/c", with: "t/new")
+    incoming(#"{"method":"item/started","params":{"threadId":"a","message":\#(active)}}"#)
+    sessions.setToolExpanded("t/new", true)
+    incoming(#"{"id":5,"result":{"details":{"input":"pwd"}}}"#)
+    let done = active.replacingOccurrences(of: "inProgress", with: "completed")
+    incoming(#"{"method":"item/completed","params":{"threadId":"a","message":\#(done)}}"#)
+    incoming(#"{"id":6,"result":{"details":{"input":"pwd","output":"/work"}}}"#)
+    guard case let .loaded(completed) = sessions.expandedTools["t/new"] else { fatalError("missing output") }
+    check(completed?.output == "/work", "a completed live call refreshes its expanded output")
+    sessions.end()
+    check(sessions.expandedTools.isEmpty, "leaving Codex clears expanded tools")
+    var requests: [[String: String]] = []
+    for await command in commands {
+        if case let .pluginCommand(_, _, "json", body) = command,
+           let request = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           request["method"] as? String == "tool/read" {
+            requests.append(request["params"] as! [String: String])
+        }
+    }
+    check(requests == ["t/c", "t/c", "t/new", "t/new"].map { ["threadId": "a", "itemId": $0] },
+          "only expanded calls request tool data for the selected item")
+}
+await testCodexToolDetails()
+
+@MainActor
 func testActiveCodexTurn() async {
     let sessions = CodexSessions()
     let commands = sessions.start(peer: "host")

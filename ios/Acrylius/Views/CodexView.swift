@@ -260,7 +260,7 @@ private struct CodexChatView: View {
                                     CodexQuestions(questions: pending, requestID: nil)
                                 }
                             } else if let tool = message.tool {
-                                CodexToolRow(tool: tool, detail: message.text)
+                                CodexToolRow(id: message.id, tool: tool, detail: message.text)
                             } else {
                                 MessageRow(message: message)
                                     .padding(.vertical, 6)
@@ -382,6 +382,8 @@ private struct CodexQuestions: View {
 }
 
 private struct CodexToolRow: View {
+    @Environment(AppModel.self) private var model
+    let id: String
     let tool: CodexTool
     let detail: String
 
@@ -402,6 +404,43 @@ private struct CodexToolRow: View {
     }
 
     var body: some View {
+        if tool.hasDetails == true {
+            DisclosureGroup(isExpanded: Binding(
+                get: { model.codex.expandedTools[id] != nil },
+                set: { model.codex.setToolExpanded(id, $0) }
+            )) {
+                if case let .loaded(details) = model.codex.expandedTools[id] {
+                    if let input = details?.input { block("Input", input) }
+                    if let output = details?.output { block("Output", output) }
+                    if details?.input == nil && details?.output == nil {
+                        Text("Tool details are unavailable.").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            } label: {
+                summary
+            }
+            .disabled(!model.codex.online)
+        } else {
+            summary
+        }
+    }
+
+    private func block(_ title: LocalizedStringKey, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(verbatim: text)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 12))
+    }
+
+    private var summary: some View {
         HStack(spacing: 8) {
             Image(systemName: action.symbol)
                 .frame(width: 18)

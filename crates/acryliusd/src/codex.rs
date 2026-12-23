@@ -100,9 +100,14 @@ impl Phone {
     }
 
     fn json(&self, value: &Value) -> Result<(), Failure> {
-        let bytes = value.to_string().into_bytes();
+        let mut bytes = value.to_string().into_bytes();
         if bytes.len() > MAX_RESPONSE {
-            return Err(Failure::Offline);
+            let Some(id) = value["id"].as_u64() else {
+                return Err(Failure::Offline);
+            };
+            bytes = json!({"id":id,"error":{"message":"This response is too large to display."}})
+                .to_string()
+                .into_bytes();
         }
         self.send("json", bytes);
         Ok(())
@@ -415,6 +420,29 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    async fn tool(&mut self, key: &str) -> Result<Value, Failure> {
+        let unavailable = Failure::Rejected("Tool details are unavailable.");
+        let Some((turn, id)) = key.split_once('/') else {
+            return Err(unavailable);
+        };
+        let mut cursor = Value::Null;
+        loop {
+            let page = self.call("thread/items/list", json!({
+                "threadId":self.current, "turnId":turn, "cursor":cursor, "limit":100, "sortDirection":"desc"
+            })).await?;
+            if let Some(entry) =
+                array(&page["data"]).find(|e| e["turnId"] == turn && e["item"]["id"] == id)
+            {
+                return tool_details(&entry["item"]).ok_or(unavailable);
+            }
+            let next = &page["nextCursor"];
+            if next.as_str().is_none_or(str::is_empty) || next == &cursor {
+                return Err(unavailable);
+            }
+            cursor = next.clone();
+        }
+    }
+
     fn message(&self, turn: &Value, item: &Value, started: bool) -> Option<Value> {
         let id = format!("{}/{}", turn.as_str()?, item["id"].as_str()?);
         match item["type"].as_str()? {
@@ -463,7 +491,8 @@ impl<'a> Session<'a> {
                 };
                 Some(json!({
                     "id":id, "user":false, "text":detail.chars().take(120).collect::<String>(),
-                    "tool":{"kind":tool, "status":status, "exitCode":item["exitCode"].as_i64(),
+                    "tool":{"kind":tool, "status":status, "hasDetails":kind != "sleep",
+                        "exitCode":item["exitCode"].as_i64(),
                         "durationMs":item["durationMs"].as_u64()}
                 }))
             }
@@ -519,6 +548,13 @@ impl<'a> Session<'a> {
                     .filter(|s| !s.is_empty())
                     .ok_or(Failure::Rejected("Refresh the conversation."))?;
                 self.history(Some(cursor)).await
+            }
+            "tool/read" if selected && self.include_tools => {
+                let key = req
+                    .params
+                    .get("itemId")
+                    .ok_or(Failure::Rejected("Tool details are unavailable."))?;
+                self.tool(key).await
             }
             "question/answer" if selected && self.subscribed => self.answer(req).await,
             "turn/start" | "turn/steer" if selected && self.subscribed => {
@@ -623,6 +659,73 @@ fn tool_summary<'a>(kind: &'a str, item: &'a Value) -> Option<(&'a str, &'a str)
     }
 }
 
+fn tool_details(item: &Value) -> Option<Value> {
+    fn display(value: &Value) -> Option<String> {
+        match value {
+            Value::Null => None,
+            Value::String(text) => Some(text.clone()),
+            _ => serde_json::to_string_pretty(value).ok(),
+        }
+    }
+
+    fn content(value: &Value) -> Option<String> {
+        if !value.is_array() {
+            return display(value);
+        }
+        let parts: Vec<_> = array(value)
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    }
+
+    let (input, output) = match item["type"].as_str()? {
+        "commandExecution" => (
+            display(&item["command"]),
+            display(&item["aggregatedOutput"]),
+        ),
+        "mcpToolCall" => {
+            let result = &item["result"];
+            let output = display(&item["error"]["message"])
+                .or_else(|| content(&result["content"]))
+                .or_else(|| display(&result["structuredContent"]));
+            (display(&item["arguments"]), output)
+        }
+        "dynamicToolCall" => (display(&item["arguments"]), content(&item["contentItems"])),
+        "functionCallOutput" => (None, content(&item["output"])),
+        "collabAgentToolCall" => (display(&item["prompt"]), display(&item["agentsStates"])),
+        "webSearch" => {
+            let action = &item["action"];
+            let input = match action["type"].as_str() {
+                Some("openPage" | "findInPage") => display(action),
+                _ => display(&action["queries"])
+                    .or_else(|| display(&action["query"]))
+                    .or_else(|| display(&item["query"])),
+            };
+            (input, display(&item["results"]))
+        }
+        "imageView" => (display(&item["path"]), None),
+        "imageGeneration" => (
+            display(&item["revisedPrompt"]),
+            display(&item["failure"]).or_else(|| display(&item["savedPath"])),
+        ),
+        "fileChange" => {
+            let changes = array(&item["changes"])
+                .filter_map(|change| {
+                    Some(format!(
+                        "{}\n{}",
+                        change["path"].as_str()?,
+                        change["diff"].as_str()?
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            (Some(changes), display(&item["status"]))
+        }
+        _ => return None,
+    };
+    Some(json!({"details":{"input":input,"output":output}}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +753,109 @@ mod tests {
             .await
             .unwrap();
         call["params"].clone()
+    }
+
+    #[tokio::test]
+    async fn tool_details_are_scoped_to_the_selected_thread_turn_and_item() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let socket = Socket::from_raw_socket(a, Role::Client, None).await;
+        let mut daemon = Socket::from_raw_socket(b, Role::Server, None).await;
+        let (events, _) = mpsc::unbounded_channel();
+        let phone = Phone {
+            peer: DeviceId::of(&[1; 32]),
+            events,
+        };
+        let server = tokio::spawn(async move {
+            let first = respond(&mut daemon, "thread/items/list", json!({
+                "data":[{"turnId":"other","item":{"type":"commandExecution","id":"call","command":"wrong"}}],
+                "nextCursor":"older"
+            })).await;
+            assert_eq!(first["threadId"], "t");
+            assert_eq!(first["turnId"], "turn");
+            assert!(first["cursor"].is_null());
+            let second = respond(
+                &mut daemon,
+                "thread/items/list",
+                json!({
+                    "data":[{"turnId":"turn","item":{"type":"commandExecution","id":"call",
+                        "command":"printf hello","aggregatedOutput":"hello\n"}}]
+                }),
+            )
+            .await;
+            assert_eq!(second["cursor"], "older");
+        });
+        let mut session = Session::new(socket, &phone);
+        session.visible.insert("t".into());
+        session.current = Some("t".into());
+        let mut read = request("tool/read");
+        read.params.insert("itemId".into(), "turn/call".into());
+        assert!(session.handle(&read).await.is_err());
+        session.include_tools = true;
+        session.current = Some("other".into());
+        assert!(session.handle(&read).await.is_err());
+        session.current = Some("t".into());
+        assert_eq!(
+            session.handle(&read).await.unwrap(),
+            json!({"details":{"input":"printf hello","output":"hello\n"}})
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn oversized_output_returns_a_request_error_without_disconnect() {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let phone = Phone {
+            peer: DeviceId::of(&[1; 32]),
+            events,
+        };
+        let mut reply = json!({"id":4});
+        reply["result"] = Value::String("x".repeat(MAX_RESPONSE));
+        phone.json(&reply).unwrap();
+        let Event::Local(LocalCommand::Plugin { body, .. }) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["id"], 4);
+        assert!(response["error"]["message"].is_string());
+        assert!(response.get("result").is_none());
+    }
+
+    #[test]
+    fn tool_details_only_include_displayable_fields() {
+        let mcp = tool_details(&json!({"type":"mcpToolCall","arguments":{"q":"test"},
+            "result":{"content":[{"type":"text","text":"first"},{"type":"image","data":"private"},
+                {"type":"text","text":"second"}],"_meta":{"private":true}}}))
+        .unwrap();
+        assert_eq!(mcp["details"]["output"], "first\nsecond");
+        assert_eq!(
+            serde_json::from_str::<Value>(mcp["details"]["input"].as_str().unwrap()).unwrap(),
+            json!({"q":"test"})
+        );
+        assert!(!mcp.to_string().contains("private"));
+        for (item, expected) in [
+            (
+                json!({"type":"mcpToolCall","error":{"message":"failed"}}),
+                "failed",
+            ),
+            (
+                json!({"type":"dynamicToolCall","contentItems":[{"type":"inputText","text":"reply"}]}),
+                "reply",
+            ),
+            (json!({"type":"functionCallOutput","output":"done"}), "done"),
+        ] {
+            assert_eq!(tool_details(&item).unwrap()["details"]["output"], expected);
+        }
+        let search = tool_details(&json!({"type":"webSearch","action":{"type":"other"},
+            "query":"q","results":["match"]}))
+        .unwrap();
+        assert_eq!(search["details"]["input"], "q");
+        assert!(
+            search["details"]["output"]
+                .as_str()
+                .unwrap()
+                .contains("match")
+        );
+        assert!(tool_details(&json!({"type":"reasoning","text":"private"})).is_none());
     }
 
     #[tokio::test]
@@ -703,6 +909,7 @@ mod tests {
         assert_eq!(items.as_array().unwrap().len(), 4);
         assert_eq!(items[0]["phase"], "commentary");
         assert_eq!(items[1]["tool"]["kind"], "read");
+        assert_eq!(items[1]["tool"]["hasDetails"], true);
         assert_eq!(items[1]["text"], "test.rs");
         assert_eq!(items[2]["tool"]["status"], "failed");
         assert_eq!(items[3]["phase"], "final_answer");
