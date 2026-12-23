@@ -458,7 +458,7 @@ private struct CodexToolRow: View {
                 ProgressView().controlSize(.mini).accessibilityLabel("Working")
             case "failed":
                 if let code = tool.exitCode, code != 0 {
-                    Text("Exit code \(code)").foregroundStyle(.red)
+                    Text("Exit code \(String(code))").foregroundStyle(.red)
                 } else {
                     Text("Failed").foregroundStyle(.red)
                 }

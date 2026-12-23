@@ -16,7 +16,7 @@
     "Output" : { "extractionState" : "manual", "localizations" : { "ru" : { "stringUnit" : { "state" : "translated", "value" : "Результат" } } } },
     "Tool details are unavailable." : { "extractionState" : "manual", "localizations" : { "ru" : { "stringUnit" : { "state" : "translated", "value" : "Данные вызова инструмента недоступны." } } } },
     "This response is too large to display." : { "extractionState" : "manual", "localizations" : { "ru" : { "stringUnit" : { "state" : "translated", "value" : "Ответ слишком большой для отображения." } } } },
-    "Exit code %lld" : { "extractionState" : "manual", "localizations" : { "ru" : { "stringUnit" : { "state" : "translated", "value" : "Код выхода %lld" } } } },
+    "Exit code %@" : { "extractionState" : "manual", "localizations" : { "ru" : { "stringUnit" : { "state" : "translated", "value" : "Код выхода %@" } } } },
     "Failed" : { "extractionState" : "manual", "localizations" : { "ru" : { "stringUnit" : { "state" : "translated", "value" : "Ошибка" } } } },
     "Declined" : { "extractionState" : "manual", "localizations" : { "ru" : { "stringUnit" : { "state" : "translated", "value" : "Отклонено" } } } },
     "Interrupted" : { "extractionState" : "manual", "localizations" : { "ru" : { "stringUnit" : { "state" : "translated", "value" : "Прервано" } } } },
