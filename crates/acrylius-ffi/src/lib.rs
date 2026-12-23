@@ -336,6 +336,27 @@ pub fn default_port() -> u16 {
     acrylius_proto::DEFAULT_PORT
 }
 
+#[uniffi::export]
+#[must_use]
+pub fn direct_endpoint(address: String) -> Option<String> {
+    use std::net::{IpAddr, SocketAddr};
+
+    let address = address.trim();
+    let endpoint = address
+        .parse::<SocketAddr>()
+        .or_else(|_| {
+            address
+                .parse::<IpAddr>()
+                .map(|ip| SocketAddr::new(ip, default_port()))
+        })
+        .ok()?;
+    let ip = endpoint.ip();
+    if endpoint.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
+        return None;
+    }
+    Some(endpoint.to_string())
+}
+
 /// How long to wait for a lock to be answered before calling it a failure.
 ///
 /// Must match what the host actually waits before answering, or a client
@@ -430,6 +451,30 @@ pub fn media_command_landed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_addresses_are_numeric_endpoints() {
+        for (input, expected) in [
+            (" 192.0.2.1 ", "192.0.2.1:1971"),
+            ("100.64.0.1:443", "100.64.0.1:443"),
+            ("2001:db8::1", "[2001:db8::1]:1971"),
+            ("[2001:db8::1]:443", "[2001:db8::1]:443"),
+        ] {
+            assert_eq!(direct_endpoint(input.into()).as_deref(), Some(expected));
+        }
+        for bad in [
+            "",
+            "pc.local:1971",
+            "bonjour:pc",
+            "192.0.2.999",
+            "192.0.2.1:0",
+            "[::1]:65536",
+            "0.0.0.0",
+            "ff02::1",
+        ] {
+            assert_eq!(direct_endpoint(bad.into()), None, "{bad}");
+        }
+    }
 
     /// The budgets a host reads are the core's own constants, not copies.
     #[test]

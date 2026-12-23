@@ -106,6 +106,15 @@ public actor CoreRuntime {
                 await t.advertise(enable: true, txt: txt)
                 await t.discover(enable: true)
             }
+            // Give Bonjour a head start even when the browser never reports a result.
+            try? await Task.sleep(for: .seconds(1))
+            guard pump != nil else { return }
+            for peer in core.peers() {
+                let addresses = DirectAddresses.load(for: peer.deviceId)
+                if !addresses.isEmpty {
+                    submit(.setFallbackAddresses(peer: peer.deviceId, transport: 1, addrs: addresses))
+                }
+            }
         }
     }
 
@@ -274,6 +283,9 @@ public actor CoreRuntime {
             ))
 
         case let .ui(event):
+            if case let .revoked(peer) = event {
+                DirectAddresses.save([], for: peer)
+            }
             ui?.emit(event)
         }
     }

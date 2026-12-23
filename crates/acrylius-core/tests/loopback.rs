@@ -11,6 +11,7 @@ use acrylius_core::link::{LinkAttrs, LinkDownReason, LinkId, TransportId, Transp
 use acrylius_core::noise::Identity;
 use acrylius_core::peer::PeerState;
 use acrylius_core::plugins::ping;
+use acrylius_core::proto::envelope::ErrorCode;
 use acrylius_core::proto::ids::DeviceId;
 use acrylius_core::vocab::{
     Action, DiscoveredPeer, Event, LocalCommand, Now, Sensitivity, UiEvent,
@@ -224,6 +225,26 @@ impl Net {
                 // A dial that is never answered, either way. Mirrors
                 // Network.framework waiting on a connection with no viable path.
                 if addr == "silent" {
+                    return;
+                }
+                if addr == "bad-response" {
+                    let link = LinkId(self.next_link);
+                    self.next_link += 1;
+                    self.queue.push_back((
+                        side,
+                        Event::LinkUp {
+                            link,
+                            attrs: LinkAttrs::loopback(transport),
+                            dial: Some(dial),
+                        },
+                    ));
+                    self.queue.push_back((
+                        side,
+                        Event::LinkRecv {
+                            link,
+                            msg: vec![0xff],
+                        },
+                    ));
                     return;
                 }
                 // Only the two cores are wired; anything else did not answer.
@@ -866,6 +887,167 @@ fn a_sighting_on_one_transport_does_not_evict_another() {
          what another put there"
     );
     assert_eq!(net.a.peer_state(&b_id), PeerState::Unreachable);
+}
+
+#[test]
+fn configured_addresses_follow_discovery_and_precede_bluetooth() {
+    let (mut net, _, peer) = paired();
+    net.ble_transport = Some(SLOWER);
+    discover_via(&mut net, Side::A, Side::B, TRANSPORT, "stale");
+    discover_via(&mut net, Side::A, Side::B, SLOWER, "B");
+    assert_eq!(net.a.transport_for(&peer), Some(TransportKind::BleGatt));
+
+    net.wall += 1_000;
+    net.dialed.clear();
+    net.ui.clear();
+    net.local(
+        Side::A,
+        LocalCommand::SetFallbackAddresses {
+            peer: peer.clone(),
+            transport: TRANSPORT,
+            addrs: ["down", "down", "bad-response", "C", "B", "unused"]
+                .map(String::from)
+                .into(),
+        },
+    );
+    assert_eq!(
+        net.dialed,
+        ["stale", "down", "bad-response", "C", "B"].map(|a| (TRANSPORT, a.into()))
+    );
+    assert_eq!(
+        net.a.transport_for(&peer),
+        Some(TransportKind::UnixLoopback)
+    );
+    assert!(net.sas_for(Side::A).is_none());
+    assert_eq!(net.c.peers().count(), 0);
+
+    lose_link(&mut net, TRANSPORT);
+    net.wall += 1_000;
+    net.dialed.clear();
+    discover(&mut net, Side::A, Side::B);
+    assert_eq!(net.dialed, [(TRANSPORT, "B".into())]);
+    assert_eq!(
+        net.a.transport_for(&peer),
+        Some(TransportKind::UnixLoopback)
+    );
+
+    net.local(
+        Side::A,
+        LocalCommand::SetFallbackAddresses {
+            peer,
+            transport: TRANSPORT,
+            addrs: vec![],
+        },
+    );
+    lose_link(&mut net, TRANSPORT);
+    net.wall += 1_000;
+    net.dialed.clear();
+    net.local(Side::A, LocalCommand::ReconsiderRoutes);
+    assert_eq!(net.dialed, [(TRANSPORT, "B".into())]);
+}
+
+#[test]
+fn fallback_edits_apply_while_discovery_is_stalled() {
+    let (mut net, _, peer) = paired();
+    net.dialed.clear();
+    discover_via(&mut net, Side::A, Side::B, TRANSPORT, "silent");
+    for addrs in [vec!["removed".into()], vec![], vec!["B".into()]] {
+        net.local(
+            Side::A,
+            LocalCommand::SetFallbackAddresses {
+                peer: peer.clone(),
+                transport: TRANSPORT,
+                addrs,
+            },
+        );
+    }
+    assert_eq!(net.dialed, [(TRANSPORT, "silent".into())]);
+    net.now += CoreConfig::default().dial_timeout_ms;
+    net.queue.push_back((Side::A, Event::Tick));
+    net.run();
+    assert_eq!(
+        net.dialed,
+        [(TRANSPORT, "silent".into()), (TRANSPORT, "B".into())]
+    );
+    assert_eq!(net.a.peer_state(&peer), PeerState::Reachable);
+}
+
+#[test]
+fn direct_retry_is_armed_after_a_cold_start_without_discovery() {
+    let (net, _, peer) = paired();
+    let config = CoreConfig::default();
+    let mut phone = CoreBuilder::new(Identity::generate().unwrap(), config.clone())
+        .restore(net.a.peers().cloned())
+        .build();
+    let now = Now {
+        monotonic_ms: 100,
+        wall_ms: net.wall,
+    };
+    let out = phone.handle(
+        now,
+        Event::Local(LocalCommand::SetFallbackAddresses {
+            peer,
+            transport: TRANSPORT,
+            addrs: vec!["vpn".into()],
+        }),
+    );
+    let [Action::Dial { dial, .. }] = out.actions.as_slice() else {
+        panic!("no direct dial")
+    };
+    let out = phone.handle(
+        now,
+        Event::DialFailed {
+            dial: *dial,
+            reason: "offline".into(),
+        },
+    );
+    let retry = now.monotonic_ms + config.reconnect_every_ms;
+    assert_eq!(out.next_deadline_ms, Some(retry));
+    let out = phone.handle(
+        Now {
+            monotonic_ms: retry,
+            ..now
+        },
+        Event::Tick,
+    );
+    assert!(matches!(out.actions.as_slice(), [Action::Dial { addr, .. }] if addr == "vpn"));
+}
+
+#[test]
+fn direct_addresses_require_a_pairing_and_can_be_cleared() {
+    let (mut net, phone, _) = paired();
+    let config = |addrs| LocalCommand::SetFallbackAddresses {
+        peer: phone.clone(),
+        transport: TRANSPORT,
+        addrs,
+    };
+    net.dialed.clear();
+    net.local(Side::B, config(vec!["down".into()]));
+    assert_eq!(net.dialed, [(TRANSPORT, "down".into())]);
+    net.local(Side::B, config(vec![]));
+    net.local(Side::B, LocalCommand::ReconsiderRoutes);
+    assert_eq!(net.dialed.len(), 1);
+    net.dialed.clear();
+    net.local(Side::B, config(vec!["silent".into(), "A".into()]));
+    net.local(
+        Side::B,
+        LocalCommand::Revoke {
+            peer: phone.clone(),
+        },
+    );
+    net.now += CoreConfig::default().dial_timeout_ms;
+    net.queue.push_back((Side::B, Event::Tick));
+    net.run();
+    assert_eq!(net.b.dial_trouble(&phone), None);
+    net.local(Side::B, config(vec!["A".into()]));
+    assert_eq!(net.dialed, [(TRANSPORT, "silent".into())]);
+    assert!(net.saw(Side::B, |e| matches!(
+        e,
+        UiEvent::Error {
+            code: ErrorCode::NotPaired,
+            ..
+        }
+    )));
 }
 
 #[test]

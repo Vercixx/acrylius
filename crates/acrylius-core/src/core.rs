@@ -20,7 +20,7 @@ use crate::vocab::{
     Sensitivity, TransferId, UiEvent,
 };
 
-/// A dial in flight: target, routes not yet tried, whether a person asked.
+/// A dial in flight: target, routes already tried, whether a person asked.
 type PeerDial = (DeviceId, Vec<(TransportId, String)>, bool);
 
 /// Cap on remembered unpaired sightings, so the map cannot leak on a
@@ -35,7 +35,7 @@ pub const BULK_DIAL_WAIT_MS: u64 = 30_000;
 struct Dialled {
     attrs: LinkAttrs,
     deadline: u64,
-    /// Routes not tried yet. See [`HandshakingLink::fallback`].
+    /// See [`HandshakingLink::fallback`].
     fallback: Option<PeerDial>,
 }
 
@@ -57,9 +57,7 @@ struct HandshakingLink {
     /// Where we dialled, when we are the one who dialled; a pairing that
     /// succeeds keeps this as the peer's known-good address.
     via: Option<(TransportId, String)>,
-    /// Routes not tried yet, kept until the session is up: a connected dial
-    /// proves a socket, not a peer, and a stalled handshake emits no
-    /// `DialFailed` to walk the rest.
+    /// Keep the dial history until the handshake succeeds.
     fallback: Option<PeerDial>,
 }
 
@@ -153,7 +151,7 @@ pub struct Core {
     /// Dials we started for pairing, and where each was aimed.
     pending_pair_dials: BTreeMap<DialToken, (TransportId, String)>,
     /// Dials to known peers: deadline (see [`crate::link::DIAL_TIMEOUT_MS`]),
-    /// routes not yet tried, and whether a person asked.
+    /// routes already tried, and whether a person asked.
     pending_peer_dials: BTreeMap<DialToken, (u64, PeerDial)>,
     /// Why the last attempt to reach a peer failed. State, not a `UiEvent`, so
     /// automatic dials cannot flicker errors; dropped on reach or forget.
@@ -577,7 +575,6 @@ impl Core {
         if let Some(d) = dial
             && let Some((_, pending)) = self.pending_peer_dials.remove(&d)
         {
-            // Untried routes travel with the link, not the dial token.
             let peer = pending.0.clone();
             self.start_session_initiator(
                 now_ms,
@@ -652,7 +649,11 @@ impl Core {
 
     fn on_link_recv(&mut self, now_ms: u64, link: LinkId, msg: &[u8], out: &mut Outcome) {
         let Ok((kind, body)) = frame::split(msg) else {
-            self.fail_link(link, "malformed frame", out);
+            let fallback = match self.links.get_mut(&link) {
+                Some(LinkState::Handshaking(h)) => h.fallback.take(),
+                _ => None,
+            };
+            self.reject_handshake(now_ms, link, fallback, "malformed frame", out);
             return;
         };
 
@@ -769,6 +770,20 @@ impl Core {
 // ------------------------------------------------------- handshake completion
 
 impl Core {
+    fn reject_handshake(
+        &mut self,
+        now_ms: u64,
+        link: LinkId,
+        fallback: Option<PeerDial>,
+        detail: &str,
+        out: &mut Outcome,
+    ) {
+        self.fail_link(link, detail, out);
+        if let Some(pending) = fallback {
+            self.try_next_route(now_ms, pending, detail, out);
+        }
+    }
+
     fn on_handshake_frame(
         &mut self,
         now_ms: u64,
@@ -784,7 +799,13 @@ impl Core {
             FrameKind::SessionHandshake
         };
         if kind != expected {
-            self.fail_link(link, "handshake frame of the wrong kind", out);
+            self.reject_handshake(
+                now_ms,
+                link,
+                h.fallback,
+                "handshake frame of the wrong kind",
+                out,
+            );
             return;
         }
         let payload = match h.hs.read(body) {
@@ -793,7 +814,7 @@ impl Core {
                 if h.pairing_flow {
                     self.pairing_attempt_failed(now_ms, link, out);
                 } else {
-                    self.fail_link(link, &e.to_string(), out);
+                    self.reject_handshake(now_ms, link, h.fallback, &e.to_string(), out);
                 }
                 return;
             }
@@ -828,7 +849,7 @@ impl Core {
                 return;
             };
             if !self.accept_hello(&peer, &payload, out) {
-                self.fail_link(link, "stale or replayed response", out);
+                self.reject_handshake(now_ms, link, h.fallback, "stale or replayed response", out);
                 return;
             }
             self.finish_session(now_ms, link, h.hs, h.attrs, peer, out);
@@ -1295,32 +1316,43 @@ impl Core {
         }
     }
 
-    /// Try the next address for a peer, or record that it cannot be reached.
-    /// Reached when a dial fails and when a connected dial's handshake times out.
     fn try_next_route(&mut self, now_ms: u64, pending: PeerDial, why: &str, out: &mut Outcome) {
-        let (peer, mut routes, by_hand) = pending;
-        // Something else got there while this was failing.
-        if self.best_link(&peer).is_some() {
+        let (peer, mut tried, by_hand) = pending;
+        if !tried.is_empty() && !self.peers.contains_key(&peer) {
             return;
         }
-        if routes.is_empty() {
+        // Settings can change while a Bonjour dial is still waiting.
+        let known = self.addrs.get(&peer).or_else(|| {
+            let fp = self.peers.get(&peer)?.fingerprint()?;
+            self.seen.get(&fp).map(|s| &s.routes)
+        });
+        let current = self.best_link_transport(&peer);
+        let next = known
+            .and_then(|routes| routes.next_untried(&tried))
+            .filter(|(transport, _)| current.is_none_or(|t| *transport < t));
+        let Some((transport, addr)) = next else {
+            if current.is_some() {
+                return;
+            }
             self.dial_trouble.insert(peer.clone(), why.to_string());
-            // Announced only when a person asked; automatic attempts run on
-            // every sighting and would flicker "unreachable".
             if by_hand {
+                if tried.is_empty() {
+                    out.ui(UiEvent::Error {
+                        peer: Some(peer.clone()),
+                        code: ErrorCode::NotAllowed,
+                        detail: format!("no address known for {peer}. {why}"),
+                    });
+                }
                 out.ui(UiEvent::PeerUnreachable { peer });
             }
             return;
-        }
-        let (transport, addr) = routes.remove(0);
+        };
+        tried.push((transport, addr.clone()));
         self.next_dial += 1;
         let next = DialToken(self.next_dial);
         self.pending_peer_dials.insert(
             next,
-            (
-                now_ms + self.config.dial_timeout_ms,
-                (peer, routes, by_hand),
-            ),
+            (now_ms + self.config.dial_timeout_ms, (peer, tried, by_hand)),
         );
         out.push(Action::Dial {
             transport,
@@ -1356,14 +1388,6 @@ impl Core {
         {
             return;
         }
-        // Last-working address first, then whatever discovery has shown.
-        let known = self.addrs.get(&peer).cloned().or_else(|| {
-            let fp = self.peers.get(&peer)?.fingerprint()?;
-            self.seen.get(&fp).map(|s| s.routes.clone())
-        });
-        let mut routes: Vec<(TransportId, String)> =
-            known.iter().flat_map(Routes::in_preference_order).collect();
-
         match self.peer_state(&peer) {
             PeerState::Unreachable => {}
             // Let the attempt in flight finish, but adopt it for a person who
@@ -1387,46 +1411,11 @@ impl Core {
                     out.ui(UiEvent::PeerReachable { peer, name });
                     return;
                 }
-                let Some(current) = self.best_link_transport(&peer) else {
-                    return;
-                };
-                routes.retain(|(t, _)| *t < current);
-                if routes.is_empty() {
-                    return;
-                }
             }
         }
-        // Best first; the rest stay behind it for `DialFailed` to walk.
-        let first = (!routes.is_empty()).then(|| routes.remove(0));
-        let Some((transport, addr)) = first else {
-            // Worded for a phone screen as much as a terminal.
-            const NOWHERE: &str = "Device is asleep or unreachable. It might be off or on \
-                                   another network.";
-            self.dial_trouble.insert(peer.clone(), NOWHERE.to_string());
-            if by_hand {
-                out.ui(UiEvent::Error {
-                    peer: Some(peer.clone()),
-                    code: ErrorCode::NotAllowed,
-                    detail: format!("no address known for {peer}. {NOWHERE}"),
-                });
-                out.ui(UiEvent::PeerUnreachable { peer });
-            }
-            return;
-        };
-        self.next_dial += 1;
-        let d = DialToken(self.next_dial);
-        self.pending_peer_dials.insert(
-            d,
-            (
-                now_ms + self.config.dial_timeout_ms,
-                (peer, routes, by_hand),
-            ),
-        );
-        out.push(Action::Dial {
-            transport,
-            addr,
-            dial: d,
-        });
+        const NOWHERE: &str = "Device is asleep or unreachable. It might be off or on \
+                               another network.";
+        self.try_next_route(now_ms, (peer, Vec::new(), by_hand), NOWHERE, out);
     }
 
     /// Any up link with a side channel, not just the freshest: the bulk
@@ -1576,19 +1565,37 @@ impl Core {
                 });
             }
             LocalCommand::ConfirmPairing { accept } => self.confirm_pairing(now_ms, accept, out),
+            LocalCommand::SetPeerAddress { ref peer, .. }
+            | LocalCommand::SetFallbackAddresses { ref peer, .. }
+                if !self.peers.contains_key(peer) =>
+            {
+                out.ui(UiEvent::Error {
+                    peer: Some(peer.clone()),
+                    code: ErrorCode::NotPaired,
+                    detail: format!("{peer} is not a paired device"),
+                });
+            }
             LocalCommand::SetPeerAddress {
                 peer,
                 transport,
                 addr,
             } => {
-                if self.peers.contains_key(&peer) {
-                    self.addrs.entry(peer).or_default().set(transport, addr);
-                } else {
-                    out.ui(UiEvent::Error {
-                        peer: Some(peer.clone()),
-                        code: ErrorCode::NotPaired,
-                        detail: format!("{peer} is not a paired device"),
-                    });
+                self.addrs.entry(peer).or_default().set(transport, addr);
+            }
+            LocalCommand::SetFallbackAddresses {
+                peer,
+                transport,
+                addrs,
+            } => {
+                let clearing = addrs.is_empty();
+                let routes = self.addrs.entry(peer.clone()).or_default();
+                routes.set_fallbacks(transport, addrs);
+                if routes.is_empty() {
+                    self.addrs.remove(&peer);
+                } else if !clearing {
+                    self.reconnect_at
+                        .get_or_insert(now_ms + self.config.reconnect_every_ms);
+                    self.connect_peer(now_ms, peer, out, false);
                 }
             }
             LocalCommand::Connect { peer } => self.connect_peer(now_ms, peer, out, true),

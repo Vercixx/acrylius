@@ -205,13 +205,20 @@ final class AppModel {
         pairingSas = nil
     }
 
+    func setDirectAddresses(_ addresses: [String], for peer: String) async {
+        guard peers.contains(where: { $0.deviceId == peer }) else { return }
+        DirectAddresses.save(addresses, for: peer)
+        await runtime?.submit(.setFallbackAddresses(peer: peer, transport: 1, addrs: addresses))
+    }
+
     /// Dial a peer now and wait until it is actually reachable; returns
     /// whether a session opened.
     @discardableResult
     func retry(_ peer: FfiPeer) async -> Bool {
         await runtime?.submit(.connect(peer: peer.deviceId))
         // Generous: a dial walks every route, and a Bluetooth handshake is slow.
-        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        let extra = DirectAddresses.load(for: peer.deviceId).count * Int(dialTimeoutMs())
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(12_000 + extra))
         while ContinuousClock.now < deadline {
             await refresh()
             if peers.first(where: { $0.deviceId == peer.deviceId })?.reachable == true {

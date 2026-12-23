@@ -59,7 +59,10 @@ final class Loopback: Transport, @unchecked Sendable {
     }
 
     func dial(addr: String, token: UInt64) async {
-        guard let peer else { fire(.dialFailed(dial: token, reason: "nobody there")); return }
+        guard let peer, addr == peer.name else {
+            fire(.dialFailed(dial: token, reason: "nobody there"))
+            return
+        }
         let (mine, theirs) = Loopback.freshPair()
         mapLink(mine, to: theirs)
         peer.mapLink(theirs, to: mine)
@@ -542,6 +545,34 @@ func testActiveCodexTurn() async {
 await testActiveCodexTurn()
 
 await alpha.stop(); await bravo.stop(); await mallory.stop()
+
+let saved = ["192.0.2.1:1971", "[2001:db8::1]:443"]
+DirectAddresses.save(saved, for: bId)
+check(DirectAddresses.load(for: bId) == saved && DirectAddresses.load(for: aId).isEmpty,
+      "direct addresses preserve order and belong to one PC")
+let phone = try CoreRuntime.bootstrap(name: "alpha", store: aStore)
+let pc = try CoreRuntime.bootstrap(name: "bravo", store: bStore)
+let phoneNet = Loopback(name: "alpha")
+let pcNet = Loopback(name: saved[1])
+phoneNet.peer = pcNet
+pcNet.peer = phoneNet
+let phoneEvents = Recorder()
+await phone.setUi(phoneEvents)
+await phone.add(transport: phoneNet)
+await pc.add(transport: pcNet)
+await pc.start()
+await phone.start()
+let reconnected = await until("direct connection") {
+    phoneEvents.has { if case let .peerReachable(id, _) = $0 { return id == bId }; return false }
+}
+check(reconnected && phoneEvents.sas() == nil,
+      "without discovery a restarted phone connects to the second IP without pairing")
+await phone.submit(.revoke(peer: bId))
+let forgot = await until("forget") {
+    phoneEvents.has { if case .revoked = $0 { return true }; return false }
+}
+check(forgot && DirectAddresses.load(for: bId).isEmpty, "forgetting the PC clears its direct addresses")
+await phone.stop(); await pc.stop()
 
 print(failures == 0 ? "\nall passed" : "\n\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

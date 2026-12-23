@@ -139,6 +139,11 @@ pub enum LocalCommand {
         transport: TransportId,
         addr: String,
     },
+    SetFallbackAddresses {
+        peer: DeviceId,
+        transport: TransportId,
+        addrs: Vec<String>,
+    },
     Connect {
         peer: DeviceId,
     },

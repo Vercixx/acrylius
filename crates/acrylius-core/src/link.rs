@@ -43,22 +43,29 @@ impl LinkId {
     }
 }
 
-/// Where a device can be reached: at most one address per transport, so one
-/// transport's sighting cannot evict another's route.
+/// Position zero is reserved for discovery. Saved addresses follow in user order.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub struct Routes(std::collections::BTreeMap<TransportId, String>);
+pub struct Routes(std::collections::BTreeMap<(TransportId, usize), String>);
 
 impl Routes {
     pub fn set(&mut self, transport: TransportId, addr: String) {
-        self.0.insert(transport, addr);
+        self.0.insert((transport, 0), addr);
+    }
+
+    pub fn set_fallbacks(&mut self, transport: TransportId, addrs: Vec<String>) {
+        self.0.retain(|&(t, i), _| t != transport || i == 0);
+        for (i, addr) in addrs.into_iter().enumerate() {
+            self.0.insert((transport, i + 1), addr);
+        }
     }
 
     /// Forget this transport's address, if it is the one given. Checked because
     /// a withdrawal can race a newer sighting on the same transport.
     /// Returns whether anything was removed.
     pub fn forget(&mut self, transport: TransportId, addr: &str) -> bool {
-        if self.0.get(&transport).is_some_and(|a| a == addr) {
-            self.0.remove(&transport);
+        let key = (transport, 0);
+        if self.0.get(&key).is_some_and(|a| a == addr) {
+            self.0.remove(&key);
             return true;
         }
         false
@@ -72,14 +79,25 @@ impl Routes {
     /// Routes to try, best first: ascending `TransportId`, which hosts assign
     /// in preference order.
     pub fn in_preference_order(&self) -> impl Iterator<Item = (TransportId, String)> + '_ {
-        self.0.iter().map(|(t, a)| (*t, a.clone()))
+        self.0.iter().map(|(&(t, _), a)| (t, a.clone()))
+    }
+
+    pub(crate) fn next_untried(
+        &self,
+        tried: &[(TransportId, String)],
+    ) -> Option<(TransportId, String)> {
+        self.0.iter().find_map(|(&(transport, pos), addr)| {
+            // Changing advertisements must not keep pushing the saved addresses back.
+            let spent = tried
+                .iter()
+                .any(|(t, a)| *t == transport && (pos == 0 || a == addr));
+            (!spent).then(|| (transport, addr.clone()))
+        })
     }
 
     /// Take everything `other` knows, letting it win where both have an answer.
     pub fn merge_from(&mut self, other: &Routes) {
-        for (t, a) in &other.0 {
-            self.0.insert(*t, a.clone());
-        }
+        self.0.extend(other.0.clone());
     }
 }
 

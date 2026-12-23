@@ -51,23 +51,22 @@ public final class NWTransport: Transport, @unchecked Sendable {
     }
     /// The counter is ours; the id is not. `linkId` namespaces it by transport
     /// so two transports counting from 1 can't collide in the core's link table.
-    private func claimLink(_ c: NWConnection) -> UInt64 {
+    private func claimLink(_ c: NWConnection, dial: UInt64) -> UInt64 {
         lock.lock(); defer { lock.unlock() }
         let id = linkId(transport: transportId, counter: nextLink)
         nextLink += 1
         connections[id] = c
+        dialled[id] = dial
         return id
     }
     private func connection(_ link: UInt64) -> NWConnection? {
         lock.lock(); defer { lock.unlock() }
         return connections[link]
     }
-    private func release(_ link: UInt64) -> NWConnection? {
+    private func release(_ link: UInt64) -> (connection: NWConnection, dial: UInt64?)? {
         lock.lock(); defer { lock.unlock() }
-        // Both tables, or a link retired before it ever came up leaves its dial
-        // token behind for as long as the transport lives.
-        dialled.removeValue(forKey: link)
-        return connections.removeValue(forKey: link)
+        guard let c = connections.removeValue(forKey: link) else { return nil }
+        return (c, dialled.removeValue(forKey: link))
     }
 
     /// Claim the dial this link was opened for, if it is still unanswered.
@@ -79,19 +78,20 @@ public final class NWTransport: Transport, @unchecked Sendable {
         return dialled.removeValue(forKey: link)
     }
 
-    private func noteDial(_ link: UInt64, _ dial: UInt64) {
-        lock.lock(); defer { lock.unlock() }
-        dialled[link] = dial
-    }
-
     /// Tell the core a link died, exactly once.
     ///
     /// Several signals can report the same drop; removing the link from the
     /// table is the claim, so only one caller ever reports it.
     @discardableResult
     private func retire(_ link: UInt64, _ reason: FfiLinkDown) -> NWConnection? {
-        guard let dead = release(link) else { return nil }
-        fire(.linkDown(link: link, reason: reason))
+        guard let (dead, pending) = release(link) else { return nil }
+        if let pending {
+            let detail: String
+            if case let .transport(message) = reason { detail = message } else { detail = "cancelled" }
+            fire(.dialFailed(dial: pending, reason: detail))
+        } else {
+            fire(.linkDown(link: link, reason: reason))
+        }
         return dead
     }
 
@@ -110,13 +110,16 @@ public final class NWTransport: Transport, @unchecked Sendable {
         if let instance = addr.stripPrefix("bonjour:") {
             endpoint = .service(name: instance, type: serviceType, domain: "local.", interface: nil)
         } else {
-            let parts = addr.split(separator: ":")
-            guard parts.count >= 2, let last = parts.last,
-                  let p = NWEndpoint.Port(String(last)) else {
+            guard let separator = addr.lastIndex(of: ":"), separator != addr.startIndex,
+                  let p = NWEndpoint.Port(String(addr[addr.index(after: separator)...])) else {
                 fire(.dialFailed(dial: token, reason: "malformed address \(addr)"))
                 return
             }
-            endpoint = .hostPort(host: .init(parts.dropLast().joined(separator: ":")), port: p)
+            var host = addr[..<separator]
+            if host.hasPrefix("[") && host.hasSuffix("]") {
+                host = host.dropFirst().dropLast()
+            }
+            endpoint = .hostPort(host: .init(String(host)), port: p)
         }
         attach(NWConnection(to: endpoint, using: Self.tcp), dial: token)
     }
@@ -165,7 +168,7 @@ public final class NWTransport: Transport, @unchecked Sendable {
     }
 
     public func close(link: UInt64) async {
-        release(link)?.cancel()
+        release(link)?.connection.cancel()
     }
 
     /// Report every connection that is no longer usable.
@@ -324,37 +327,21 @@ public final class NWTransport: Transport, @unchecked Sendable {
 
     // MARK: - connection plumbing
 
-    private func attach(_ c: NWConnection, dial: UInt64?) {
-        let link = claimLink(c)
-        if let dial {
-            noteDial(link, dial)
-            boundDial(link, c)
-        }
+    private func attach(_ c: NWConnection, dial: UInt64) {
+        let link = claimLink(c, dial: dial)
+        boundDial(link, c)
         c.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
             case .ready:
-                // The dial is answered here and nowhere else; after this,
-                // anything that happens to the connection is a link going down.
+                guard let pending = self.answerDial(link) else { return }
                 self.fire(.linkUp(link: link, attrs: tcpLanAttrs(transport: self.transportId),
-                                  dial: self.answerDial(link)))
+                                  dial: pending))
                 self.receiveHeader(c, link: link)
             case let .failed(error):
-                if let pending = self.answerDial(link) {
-                    _ = self.release(link)
-                    self.fire(.dialFailed(dial: pending, reason: "\(error)"))
-                } else {
-                    self.retire(link, .transport(detail: "\(error)"))
-                }
+                self.retire(link, .transport(detail: "\(error)"))
             case .cancelled:
-                // A dial cancelled before it ever came up still has to be
-                // answered, or the core waits on it for as long as it lives.
-                if let pending = self.answerDial(link) {
-                    _ = self.release(link)
-                    self.fire(.dialFailed(dial: pending, reason: "cancelled"))
-                } else {
-                    self.retire(link, .closed)
-                }
+                self.retire(link, .closed)
             default:
                 break
             }

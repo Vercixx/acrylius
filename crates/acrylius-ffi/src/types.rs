@@ -209,6 +209,11 @@ pub enum FfiEvent {
         transport: u16,
         addr: String,
     },
+    SetFallbackAddresses {
+        peer: String,
+        transport: u16,
+        addrs: Vec<String>,
+    },
     Connect {
         peer: String,
     },
@@ -339,6 +344,15 @@ impl TryFrom<FfiEvent> for cv::Event {
                 peer: peer(&p)?,
                 transport: cl::TransportId(transport),
                 addr,
+            }),
+            FfiEvent::SetFallbackAddresses {
+                peer: p,
+                transport,
+                addrs,
+            } => Self::Local(L::SetFallbackAddresses {
+                peer: peer(&p)?,
+                transport: cl::TransportId(transport),
+                addrs,
             }),
             FfiEvent::Connect { peer: p } => Self::Local(L::Connect { peer: peer(&p)? }),
             FfiEvent::ReconsiderRoutes => Self::Local(L::ReconsiderRoutes),

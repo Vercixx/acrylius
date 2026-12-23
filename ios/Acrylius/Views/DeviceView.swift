@@ -8,7 +8,7 @@ import UIKit
 /// How a link kind reads to a person; `nil` when nothing carries the session.
 func carrying(_ kind: FfiTransportKind?) -> String? {
     switch kind {
-    case .tcpLan: "Wi-Fi"
+    case .tcpLan: "TCP"
     case .bleGatt: "Bluetooth"
     case .unixLoopback: String(localized: "This device")
     case let .custom(name): name
@@ -50,6 +50,11 @@ struct DeviceView: View {
                 }
                 if let over = carrying(peer.transport) {
                     LabeledContent("Transport", value: over)
+                }
+                NavigationLink {
+                    DirectAddressesView(peer: peer.deviceId)
+                } label: {
+                    Label("Direct IP addresses", systemImage: "network")
                 }
             } footer: {
                 if peer.state == .unreachable {
@@ -184,6 +189,56 @@ struct DeviceView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("You'll need to pair \(peer.name) with this \(UIDevice.current.model) again.")
+        }
+    }
+}
+
+private struct DirectAddressesView: View {
+    @Environment(AppModel.self) private var model
+    let peer: String
+    @State private var addresses: [String]
+    @State private var input = ""
+
+    init(peer: String) {
+        self.peer = peer
+        _addresses = State(initialValue: DirectAddresses.load(for: peer))
+    }
+
+    var body: some View {
+        let endpoint = directEndpoint(address: input)
+        Form {
+            Section {
+                ForEach(addresses, id: \.self) { address in
+                    Text(address).font(.body.monospaced())
+                }
+                .onDelete { addresses.remove(atOffsets: $0) }
+                .onMove { addresses.move(fromOffsets: $0, toOffset: $1) }
+            } footer: {
+                Text("If Bonjour can’t reach this computer, Acrylius tries these addresses in order. You can use a VPN address.")
+            }
+            Section {
+                TextField("IP address or IP:port", text: $input)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                Button("Add address") {
+                    guard let endpoint else { return }
+                    addresses.append(endpoint)
+                    input = ""
+                }
+                .disabled(endpoint.map { addresses.contains($0) } ?? true)
+            } footer: {
+                if let endpoint, addresses.contains(endpoint) {
+                    Text("Address already saved.")
+                } else if !input.isEmpty && endpoint == nil {
+                    Text("Enter a valid IPv4 or IPv6 address. Use brackets for IPv6 with a port.")
+                }
+            }
+        }
+        .navigationTitle("Direct IP addresses")
+        .toolbar { EditButton() }
+        .onChange(of: addresses) {
+            Task { await model.setDirectAddresses(addresses, for: peer) }
         }
     }
 }
