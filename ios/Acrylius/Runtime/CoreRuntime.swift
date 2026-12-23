@@ -60,9 +60,8 @@ public actor CoreRuntime {
 
     public func add(transport: any Transport) async {
         transports[transport.transportId] = transport
-        await transport.start { [weak self] event in
-            // Transports only ever yield here: the one-way door against reentrancy.
-            Task { await self?.submit(event) }
+        if let events {
+            await transport.start { events.yield($0) }
         }
     }
 
@@ -87,7 +86,7 @@ public actor CoreRuntime {
         }
     }
 
-    public func start() {
+    public func start() async {
         guard pump == nil else { return }
         let (stream, continuation) = AsyncStream<FfiEvent>.makeStream(bufferingPolicy: .unbounded)
         events = continuation
@@ -95,6 +94,9 @@ public actor CoreRuntime {
             for await event in stream {
                 await self?.step(event)
             }
+        }
+        for transport in transports.values {
+            await transport.start { continuation.yield($0) }
         }
         Task {
             let txt = [
@@ -120,6 +122,7 @@ public actor CoreRuntime {
 
     public func stop() {
         events?.finish()
+        events = nil
         pump?.cancel()
         timer?.cancel()
         pump = nil

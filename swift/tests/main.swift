@@ -35,7 +35,7 @@ final class Loopback: Transport, @unchecked Sendable {
         lock.lock(); emit = f; lock.unlock()
     }
 
-    private func fire(_ e: FfiEvent) {
+    func fire(_ e: FfiEvent) {
         lock.lock(); let f = emit; lock.unlock()
         f?(e)
     }
@@ -152,6 +152,19 @@ await bravo.start()
 let aId = await alpha.deviceId()
 let bId = await bravo.deviceId()
 check(aId != bId, "two runtimes have distinct identities")
+
+let fingerprint = await bravo.fingerprint()
+let names = (0..<128).map(String.init)
+for name in names {
+    aNet.fire(.discovered(transport: 1, peer: FfiDiscoveredPeer(
+        fingerprint: fingerprint, name: name, addr: "bravo", pairing: false)))
+}
+let received = await until("transport burst") { aRec.snapshot().count >= names.count }
+let delivered = aRec.snapshot().compactMap { event -> String? in
+    if case let .discovered(_, name, _, _, _) = event { return name }
+    return nil
+}
+check(received && delivered == names, "transport callbacks reach the core in order")
 
 // --- the capabilities a phone offers -------------------------------------
 let offered = Set(await alpha.capsIn())
@@ -464,11 +477,14 @@ func testCodex() async {
     await expectCommand("json", "turn/start")
     sessions.ingest(.peerUnreachable(peer: "desktop"))
     check(sessions.issue != nil && sessions.draft == "Another" && !sessions.canSend, "an uncertain send keeps the draft")
+    check(sessions.peer == "desktop" && sessions.selected?.id == "a", "a lost link keeps the conversation open")
     sessions.ingest(codexAvailable)
     await expectCommand("open")
     incoming(#"{"method":"ready"}"#)
     await expectCommand("json", "thread/list")
     await expectCommand("json", "thread/read")
+    incoming(#"{"id":8,"result":{"thread":\#(live),"messages":[\#(message)]}}"#)
+    check(sessions.canSend && sessions.draft == "Another" && !sessions.sending, "reconnecting restores the draft without resending")
     sessions.ingest(.revoked(peer: "desktop"))
     check(sessions.messages.isEmpty && sessions.threads.isEmpty && sessions.draft.isEmpty, "revocation clears Codex data")
 }

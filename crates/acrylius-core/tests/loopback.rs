@@ -496,12 +496,7 @@ enum Dials {
     Never,
 }
 
-/// Deliver a well-formed transport frame that will not decrypt, on a live link.
-///
-/// Junk is refused by framing before reaching an established session; this
-/// exercises the established-session path. The link stays in the harness's
-/// table on purpose since the core, not the harness, must drop it.
-fn deliver_undecryptable(net: &mut Net, side: Side, transport: TransportId) {
+fn deliver_frame(net: &mut Net, side: Side, transport: TransportId, msg: Vec<u8>) {
     // The last live link, not the first: pairing leaves closed ones in front.
     let link = net
         .links
@@ -510,10 +505,6 @@ fn deliver_undecryptable(net: &mut Net, side: Side, transport: TransportId) {
         .find(|(s, t, _)| *s == side && *t == transport)
         .map(|(_, _, l)| *l)
         .expect("a live link to spoil");
-    let msg = acrylius_core::proto::frame::join(
-        acrylius_core::proto::frame::FrameKind::Transport,
-        &[0xffu8; 32],
-    );
     net.queue.push_back((
         side,
         Event::LinkRecv {
@@ -790,24 +781,27 @@ fn a_peer_that_reconnects_is_not_answered_over_the_socket_it_abandoned() {
 
 #[test]
 fn a_session_dropped_over_a_bad_frame_says_the_device_has_gone() {
-    // Dropping a link because the peer sent nonsense is right; doing it in
-    // silence, leaving the device `Reachable` with no route, is not.
-    let (mut net, _a_id, b_id) = paired();
-    discover(&mut net, Side::A, Side::B);
-    assert_eq!(net.a.peer_state(&b_id), PeerState::Reachable);
-
-    net.ui.clear();
-    deliver_undecryptable(&mut net, Side::A, TRANSPORT);
-
-    assert!(
-        net.saw(Side::A, |e| matches!(e, UiEvent::PeerUnreachable { .. })),
-        "the session was dropped and nobody was told"
+    let undecryptable = acrylius_core::proto::frame::join(
+        acrylius_core::proto::frame::FrameKind::Transport,
+        &[0xff; 32],
     );
-    assert_eq!(
-        net.a.peer_state(&b_id),
-        PeerState::Unreachable,
-        "and the core must not still believe it can be reached"
-    );
+    for frame in [undecryptable, vec![0xff], vec![]] {
+        let (mut net, _, b_id) = paired();
+        discover(&mut net, Side::A, Side::B);
+        assert_eq!(net.a.peer_state(&b_id), PeerState::Reachable);
+
+        net.ui.clear();
+        deliver_frame(&mut net, Side::A, TRANSPORT, frame);
+        assert!(net.saw(
+            Side::A,
+            |e| matches!(e, UiEvent::PeerUnreachable { peer } if peer == &b_id)
+        ));
+        assert_eq!(net.a.peer_state(&b_id), PeerState::Unreachable);
+
+        net.wall += 1_000;
+        tick(&mut net, Side::A);
+        assert_eq!(net.a.peer_state(&b_id), PeerState::Reachable);
+    }
 }
 
 #[test]

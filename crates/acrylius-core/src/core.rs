@@ -648,16 +648,20 @@ impl Core {
     }
 
     fn on_link_recv(&mut self, now_ms: u64, link: LinkId, msg: &[u8], out: &mut Outcome) {
+        let state = self.links.remove(&link);
         let Ok((kind, body)) = frame::split(msg) else {
-            let fallback = match self.links.get_mut(&link) {
-                Some(LinkState::Handshaking(h)) => h.fallback.take(),
+            let fallback = match state {
+                Some(LinkState::Up(u)) => {
+                    return self.fail_up_link(now_ms, link, u, "malformed frame", out);
+                }
+                Some(LinkState::Handshaking(h)) => h.fallback,
                 _ => None,
             };
             self.reject_handshake(now_ms, link, fallback, "malformed frame", out);
             return;
         };
 
-        match self.links.remove(&link) {
+        match state {
             Some(LinkState::Pending(p)) => self.on_first_frame(now_ms, link, p, kind, body, out),
             Some(LinkState::Handshaking(h)) => {
                 self.on_handshake_frame(now_ms, link, h, kind, body, out);

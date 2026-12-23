@@ -624,9 +624,14 @@ final class AppModel {
             }
         case let .error(peer, code, detail):
             // Local Network denial is silent — iOS offers no API to query it.
-            lastError = detail.contains("local network")
+            let message = detail.contains("local network")
                 ? String(localized: "Allow local network access in Settings → Privacy → Local Network.")
                 : "\(errorText(code: code)): \(fromCore(detail))"
+            if let active = codex.peer, peer == active || peer == nil {
+                codex.issue = message
+            } else {
+                lastError = message
+            }
             // `nil` peer means the failure belongs to this phone.
             if let peer {
                 catalog.note(error: detail, for: peer)

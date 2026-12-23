@@ -143,7 +143,7 @@ final class CodexSessions {
     var scrollToLatest = 0
 
     private(set) var connecting = false
-    @ObservationIgnored private var peer: String?
+    @ObservationIgnored private(set) var peer: String?
     @ObservationIgnored private var outgoing: AsyncStream<FfiEvent>.Continuation?
     @ObservationIgnored private var serial = 0
     @ObservationIgnored private var pending: [Int: CodexRequest] = [:]
