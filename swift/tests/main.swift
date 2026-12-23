@@ -523,6 +523,8 @@ func testCodexToolDetails() async {
     incoming(#"{"id":5,"result":{"details":{"input":"pwd"}}}"#)
     let done = active.replacingOccurrences(of: "inProgress", with: "completed")
     incoming(#"{"method":"item/completed","params":{"threadId":"a","message":\#(done)}}"#)
+    check(sessions.expandedTools["t/new"] == .loaded(CodexToolDetails(input: "pwd", output: nil)),
+          "the input stays visible while the final output loads")
     incoming(#"{"id":6,"result":{"details":{"input":"pwd","output":"/work"}}}"#)
     guard case let .loaded(completed) = sessions.expandedTools["t/new"] else { fatalError("missing output") }
     check(completed?.output == "/work", "a completed live call refreshes its expanded output")

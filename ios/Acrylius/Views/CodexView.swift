@@ -138,6 +138,7 @@ private struct CodexNotice: View {
 
 private struct CodexChatView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let peerID: String
     @State private var following = true
     @State private var loadingAnchor: String?
@@ -272,6 +273,7 @@ private struct CodexChatView: View {
                         Color.clear.frame(height: 1)
                             .id("end")
                     }
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: sessions.expandedTools)
                     .padding(.horizontal)
                     .padding(.top, 16)
                     .background {
@@ -415,12 +417,13 @@ private struct CodexToolRow: View {
                     if details?.input == nil && details?.output == nil {
                         Text("Tool details are unavailable.").font(.caption).foregroundStyle(.secondary)
                     }
-                } else {
+                } else if case .loading = model.codex.expandedTools[id] {
                     ProgressView().controlSize(.small)
                 }
             } label: {
                 summary
             }
+            .clipped()
             .disabled(!model.codex.online)
         } else {
             summary

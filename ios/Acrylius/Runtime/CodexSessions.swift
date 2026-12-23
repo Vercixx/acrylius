@@ -79,7 +79,7 @@ struct CodexTool: Decodable, Equatable {
     let hasDetails: Bool?
 }
 
-struct CodexToolDetails: Decodable {
+struct CodexToolDetails: Decodable, Equatable {
     let input: String?
     let output: String?
 }
@@ -119,7 +119,7 @@ private struct CodexRequest: Encodable {
 
 @MainActor @Observable
 final class CodexSessions {
-    enum ToolDisplay {
+    enum ToolDisplay: Equatable {
         case loading
         case loaded(CodexToolDetails?)
     }
@@ -291,7 +291,7 @@ final class CodexSessions {
         }
         guard online, let selected,
               messages.contains(where: { $0.id == id && $0.tool?.hasDetails == true }) else { return }
-        expandedTools[id] = .loading
+        if expandedTools[id] == nil { expandedTools[id] = .loading }
         request("tool/read", ["threadId": selected.id, "itemId": id])
     }
 
